@@ -1,6 +1,8 @@
 #!/bin/bash
 
-# Usage: bash router.sh [node-name-or-ip] [prefill-port] [decode-port] [router-port]
+# Usage: bash router.sh [prefill-node] [decode-node] [prefill-port] [decode-port] [router-port]
+# SZ nodes: sz-s1..sz-s10, s1..s10, S1..S10. DRY_RUN=1 prints configuration only.
+source "$(dirname "${BASH_SOURCE[0]}")/network-common.sh" || exit 1
 prefill_node="${1:-node20}"
 decode_node="${2:-node22}"
 prefill_port="${3:-10015}"
@@ -18,6 +20,11 @@ request_timeout="${ROUTER_REQUEST_TIMEOUT_SECS:-7200}"
 # a 13.13.7.x prefill URL cannot be reached from a decode there (the RDMA NIC
 # itself is chosen by run_dpsk-v41.sh, see IB_RAIL / PD_PEER).
 resolve_node_ip() {
+    local sz_ip
+    if sz_ip=$(pd_sz_node_ip "$1"); then
+        echo "$sz_ip"
+        return
+    fi
     case "$1" in
         "") hostname -I | awk '{print $1}' ;;
         node2|nmz2|node9|nmz9|\
@@ -25,10 +32,6 @@ resolve_node_ip() {
         node26|nmz26|node28|nmz28|node104|nmz104|node105|nmz105|node107|nmz107|node110|nmz110)
             echo "10.16.1.${1//[!0-9]/}" ;;
         sglang2) echo 10.16.1.33 ;;
-        s1)      echo 10.41.103.12 ;;
-        s5)      echo 10.41.103.19 ;;
-        s6)      echo 10.41.103.11 ;;
-        s7)      echo 10.41.103.8 ;;
         *.*.*.*) echo "$1" ;;
         *)
             echo "Invalid host identifier: $1" >&2
@@ -39,6 +42,16 @@ resolve_node_ip() {
 
 p_ip=$(resolve_node_ip "$prefill_node") || exit 1
 d_ip=$(resolve_node_ip "$decode_node") || exit 1
+
+# Keep both PD workers reachable even when the shell has an external proxy.
+export no_proxy="$(pd_build_no_proxy "$p_ip" "$d_ip")"
+export NO_PROXY="$no_proxy"
+
+if [[ "${DRY_RUN:-0}" == 1 ]]; then
+    echo "prefill=${p_ip}:${prefill_port} decode=${d_ip}:${decode_port} bootstrap=${bootstrap_port} router=${router_port}"
+    echo "NO_PROXY=$NO_PROXY"
+    exit 0
+fi
 
 # 本机 ip_local_port_range = 1024-65535 且没有 ip_local_reserved_ports，
 # 内核会把 29000 / 30000 这类端口随机分配给其它进程的出站连接做源端口，

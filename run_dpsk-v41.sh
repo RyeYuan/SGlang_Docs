@@ -8,9 +8,9 @@
 #   - HCU_NUM>8 switches to a multi-node launch (NNODES / NODE_RANK)
 #
 # 需要新增 / 修改「指令」或「环境变量」时，只改下面 OPT-BEGIN 那个登记处。
-# source /home/unset_proxy.sh  # uncomment if a proxy breaks the PD bootstrap server
 
 set -o pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/pd-script/network-common.sh" || exit 1
 
 # ===========================================================================
 #  动态优化点登记处
@@ -89,9 +89,21 @@ set -o pipefail
 # ---- 20261112 Optimizations ----
 ##env SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK=1, only work in prefill, default as 0
 #
+# ---- 20261117 Optimizations ----
+##env SGLANG_OPT_DSV41_SMALL_OP_FUSION=1, only work in decode, default as 0
+#
+# ---- 20261118 Optimizations ----
+#env HIPBLASLT_TUNING_OVERRIDE_FILE=/home/proj_dpsk-v4/configs/hipblaslt_dpskv41_prefill_1_16384.config
+#env SGLANG_HCU_ROCBLAS_NN=1
+#
+# ---- 20261119 Optimizations ----
+#env SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED=1
+#
+# ---- 20261124 Optimizations(switch to 'main' branch) ----
+##arg --enable-encoder-swa-bounded-replay, work only in real PD disaggregation prefill and decode, or standalone prefill but only single batch
+#
 ##arg --cuda-graph-backend-decode disabled
 ##arg --enable-cp-decode-attn-tp
-##env SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED=1, need to lightop support special page_size
 #
 # <<< OPT-END
 #
@@ -162,7 +174,8 @@ Positional arguments:
   MODEL_PATH  Model checkpoint. Default: DeepSeek-V4.1-Flash-Channel-FP8.
   RANK_ID     Node rank for multi-node launch; ignored on one node.
   HOST        Optional distributed-init host alias. Supported: node18, node20,
-              node22, node26, node104, node107, node110, sglang2.
+              node22, node26, node104, node107, node110, sglang2,
+              sz-s1..sz-s10 (also s1..s10 / S1..S10), or an IPv4 address.
               Default: first local IP address.
 
 Core selectors:
@@ -195,6 +208,8 @@ Core selectors:
                             MoE runtime for the P/D paths (default: deepep when
                             PD_MODE is set, none otherwise). P/D paths require
                             deepep or megamoe.
+  BCG_ENABLE=0|1            Prefill breakable graphs (default: 0); BCG_BUCKETS or
+                            BCG_MAX_TOKENS=2048; BCG_MAX_CONTEXT=16384.
   PC_ENABLE=0|1             Radix cache (default: 0). PD_OPEN=1 decode with
                             PC_ENABLE=1 enables the DSV4 decode radix path.
   DSPARK=0|1                Enable DSpark speculation (default: 1). The
@@ -211,6 +226,12 @@ Core selectors:
   PD_PEER=HOST              The other PD end (nmz107, node107, ...); picks
                             IB_RAIL=12 when it is only on 12.12.12.x.
   IB_DEVICES=LIST           PD/distributed RDMA devices; overrides IB_RAIL
+  SOCKET_IFNAME=NAME        Override the local NCCL/GLOO socket interface.
+                            SZ nodes use ens30np0 when available; otherwise
+                            set this explicitly for the node's data network.
+  PD_NO_PROXY=LIST          Additional comma-separated direct HTTP destinations.
+                            PD always bypasses proxies for all SZ nodes and
+                            private IPv4 networks, preserving external proxies.
   NNODES=N                  Multi-node count (default: 2).
   NODE_RANK=N               Overrides positional RANK_ID.
   DIST_INIT_PORT=N          Generic multi-node init port (default: 6245).
@@ -246,7 +267,9 @@ Core selectors:
                                     daemon's weights instead of reading the disk.
                             Both runs must use identical settings (same env,
                             MODEL_PATH, topology, EPLB_LOCATION); restart the
-                            daemon after changing any of them. Needs DSPARK=0.
+                            daemon after changing any of them. With DSPARK=1,
+                            the daemon caches the target model and the DSpark
+                            draft loads from disk.
   DRY_RUN=1                 Print the resolved command without starting.
 
 Adding an optimization point:
@@ -296,7 +319,7 @@ EOF
 }
 
 resolve_ip() {
-    local host_arg=$1 detected_ip
+    local host_arg=$1 detected_ip sz_ip
     if [[ -z "$host_arg" ]]; then
         detected_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
         if [[ -z "$detected_ip" ]]; then
@@ -307,12 +330,11 @@ resolve_ip() {
         return
     fi
 
+    if sz_ip=$(pd_sz_node_ip "$host_arg"); then
+        echo "$sz_ip"
+        return
+    fi
     case "$host_arg" in
-        S1) echo 10.243.1.1 ;;
-        S4) echo 10.243.1.4 ;;
-        S5) echo 10.243.1.5 ;;
-        S7) echo 10.243.1.5 ;;
-        S9) echo 10.243.1.9 ;;
         node18) echo 13.13.2.18 ;;
         node20) echo 13.13.2.20 ;;
         node22) echo 13.13.2.22 ;;
@@ -322,16 +344,21 @@ resolve_ip() {
         node107) echo 12.12.12.107 ;;
         node110) echo 12.12.12.110 ;;
         sglang2) echo 10.16.1.33 ;;
-        *) die "Invalid HOST=$host_arg (expected: node18|node20|node22|node26|node104|node105|node107|node110|sglang2)" ;;
+        *.*.*.*) echo "$host_arg" ;;
+        *) die "Invalid HOST=$host_arg (expected a supported node alias, sz-s1..sz-s10, or IPv4 address)" ;;
     esac
 }
 
 resolve_network_interface() {
+    if pd_sz_node_ip "$1" >/dev/null; then
+        [[ -d /sys/class/net/ens30np0 ]] || die "No ens30np0 on $1; set SOCKET_IFNAME to its data-network interface"
+        echo ens30np0
+        return
+    fi
     case "$1" in
         nmz26|nmz20|nmz22|nmz21|nmz18|nmz15|nmz28) echo ens66f1np1 ;;
         nmz7) echo ens61f1np1 ;;  # rail 2 (13.13.2.7); its ens66f1np1 is rail 4
         nmz105|nmz107|nmz104|nmz110) echo ens65f0np0 ;;
-        S1|S4|S5|S6|S7|S9) echo ens30np0 ;;
         sglang5) echo eth0 ;;
         sglang8) echo enp113s0f0np0 ;;
         sglang6) echo eth10 ;;
@@ -556,10 +583,11 @@ rank_id=${3:-0}  # Default multi-node rank; NODE_RANK can override it.
 host_arg=${4:-}
 ip=$(resolve_ip "$host_arg") || exit $?
 the_host=$(hostname)
-net_ifname=$(resolve_network_interface "$the_host")
+net_ifname=${SOCKET_IFNAME:-$(resolve_network_interface "$the_host")} || exit $?
+[[ -z "${SOCKET_IFNAME:-}" || -d "/sys/class/net/$SOCKET_IFNAME" ]] || die "SOCKET_IFNAME=$SOCKET_IFNAME does not exist"
 # On the 12/13.13 fabrics the socket interface follows the RDMA NIC, so a
 # multi-node group on IB_RAIL=12 also talks TCP over 12.12.12.x.
-if [[ -n "$default_ib_devices" && "$IB_DEVICES" == "$default_ib_devices" ]]; then
+if [[ -z "${SOCKET_IFNAME:-}" && -n "$default_ib_devices" && "$IB_DEVICES" == "$default_ib_devices" ]]; then
     ib_netdev=$(ls "/sys/class/infiniband/$IB_DEVICES/device/net" 2>/dev/null | head -1)
     [[ -z "$ib_netdev" ]] || net_ifname=$ib_netdev
 fi
@@ -682,6 +710,9 @@ fi
 # Disaggregation transport only. A PD_OPEN=0 prefill/decode run has no peer
 # to transfer to, so the mooncake/UCX settings would be dead configuration.
 if [[ "$pd_open" == 1 ]]; then
+    # PD bootstrap registration and peer HTTP traffic must stay on the LAN.
+    pd_no_proxy=$(pd_build_no_proxy "$ip")
+    env_vars+=("no_proxy=$pd_no_proxy" "NO_PROXY=$pd_no_proxy")
     env_vars+=(
         "MC_ENABLE_DEST_DEVICE_AFFINITY=1"
         "UCX_NET_DEVICES=$IB_DEVICES"
@@ -758,6 +789,7 @@ fi
 if [[ "$pd_mode" == prefill ]]; then
     env_vars+=(
         "SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK=1"
+        "SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION=1"
     )
 fi
 
@@ -765,6 +797,7 @@ if [[ "$pd_mode" == decode ]]; then
     env_vars+=(
         "DEEPEP_ENABLE_LL_LAYERED_OPT=1"
         "ROCSHMEM_DISABLE_HDP_FLUSH=1"
+        "SGLANG_OPT_DSV41_SMALL_OP_FUSION=1"
         # "SGLANG_DSPARK_TARGET_LM_HEAD_VP_SIZE=$dp_size"
     )
 fi
@@ -785,7 +818,6 @@ DEFAULT_ARGS=(
     --trust-remote-code
     --dist-timeout 10000
     --watchdog-timeout 3600
-    --cuda-graph-backend-prefill disabled
     --skip-server-warmup
     --mem-fraction-static "$mem_fraction_static"
     --max-running-requests "$max_running_requests"
@@ -817,6 +849,35 @@ case "$pd_mode" in
     decode) append_decode_args ;;
 esac
 
+if [[ "$pd_open" == 1 ]] || [[ ${FORCE_USE_ENCODER_SWA_BOUNDED_REPLAY:-0} == 1 ]]; then
+    DEFAULT_ARGS+=(--enable-encoder-swa-bounded-replay)
+fi
+
+case "${BCG_ENABLE:-0}" in
+    0) DEFAULT_ARGS+=(--cuda-graph-backend-prefill disabled) ;;
+    1)
+        [[ "$pd_mode" == prefill ]] || die "BCG_ENABLE requires PD_MODE=prefill"
+        # Partial BCG mode, but enable bounded replay BCG
+        if [[ "$moe_mode" == megamoe && "${DECODER_SWA_BOUNDED_REPLAY:-1}" == 1 ]]; then
+            DEFAULT_ARGS+=(--cuda-graph-backend-prefill disabled)
+            export SGLANG_HCU_BOUNDED_PREFIX_BCG="${SGLANG_HCU_BOUNDED_PREFIX_BCG:-1}"
+        else # Traditional BCG prefill: full breakable prefill with optional bucketed batch sizes.
+            DEFAULT_ARGS+=(--cuda-graph-backend-prefill breakable)
+            if [[ -n "${BCG_BUCKETS:-}" ]]; then
+                read -r -a bcg_buckets <<< "${BCG_BUCKETS//,/ }"
+                DEFAULT_ARGS+=(--cuda-graph-bs-prefill "${bcg_buckets[@]}")
+            else
+                DEFAULT_ARGS+=(--cuda-graph-max-bs-prefill "${BCG_MAX_TOKENS:-2048}")
+            fi
+            export SGLANG_HCU_DSV41_BCG_CP_V2=1
+            if [[ "${BCG_MAX_CONTEXT:-16384}" != 0 ]]; then
+                DEFAULT_ARGS+=(--cuda-graph-prefill-max-context "${BCG_MAX_CONTEXT:-16384}")
+                DEFAULT_ARGS+=(--cuda-graph-max-seq-len-prefill "${BCG_MAX_CONTEXT:-16384}")
+            fi
+        fi
+        ;;
+    *) die "BCG_ENABLE must be 0 or 1" ;;
+esac
 [[ "$pc_enable" != 0 ]] || DEFAULT_ARGS+=(--disable-radix-cache)
 if [[ "$pc_enable" == 1 && "$pd_open" == 1 && "$pd_mode" == decode ]]; then
     DEFAULT_ARGS+=(--disaggregation-decode-enable-radix-cache)
@@ -857,7 +918,6 @@ log_suffix=""
 case "$weight_cache" in
     off) ;;
     daemon|client)
-        [[ "$dspark_enable" != 1 ]] || die "WEIGHT_CACHE=$weight_cache needs DSPARK=0: the weight cache does not export the draft model"
         # The adapted tree must be the one python resolves (see PYTHONPATH above).
         python3 - <<'PYCHECK' || die "WEIGHT_CACHE=$weight_cache: the sglang tree on PYTHONPATH has no weight_cache/extra_state.py (channel-FP8 adaptation); point PYTHONPATH at the adapted tree"
 import importlib.util, os, sys
