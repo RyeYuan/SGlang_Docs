@@ -918,16 +918,21 @@ log_suffix=""
 case "$weight_cache" in
     off) ;;
     daemon|client)
-        # The adapted tree must be the one python resolves (see PYTHONPATH above).
-        python3 - <<'PYCHECK' || die "WEIGHT_CACHE=$weight_cache: the sglang tree on PYTHONPATH has no weight_cache/extra_state.py (channel-FP8 adaptation); point PYTHONPATH at the adapted tree"
-import importlib.util, os, sys
-spec = importlib.util.find_spec("sglang")
-root = os.path.dirname(spec.origin) if spec and spec.origin else ""
-sys.exit(0 if os.path.isfile(os.path.join(root, "srt", "weight_cache", "extra_state.py")) else 1)
-PYCHECK
+        if [[ -n ${OPEN_SGLANG_PYTHON:-} && -n ${OPEN_SGLANG_PYTHONPATH:-} ]]; then
+            cache_python=(env HCU_ADAPTER_HOST=sglang "PYTHONPATH=$OPEN_SGLANG_PYTHONPATH" "$OPEN_SGLANG_PYTHON")
+            cache_module=hcu_sglang.weight_cache
+            HCU_ADAPTER_HOST=none PYTHONPATH="$OPEN_SGLANG_PYTHONPATH" "$OPEN_SGLANG_PYTHON" -S -c \
+                'from importlib.util import find_spec; assert find_spec("hcu_sglang.weight_cache.launcher")' ||
+                die "WEIGHT_CACHE=$weight_cache: HCU plugin weight-cache launcher not available in $OPEN_SGLANG_PYTHONPATH"
+        else
+            cache_python=(python3)
+            cache_module=sglang.srt.weight_cache.daemon
+            python3 -c 'import importlib.util; assert importlib.util.find_spec("sglang.srt.weight_cache.extra_state")' ||
+                die "WEIGHT_CACHE=$weight_cache requires the HCU plugin environment or a framework with channel-FP8 weight-cache support"
+        fi
         if [[ "$weight_cache" == daemon ]]; then
-            launch_cmd=(python3 -m sglang.srt.weight_cache.daemon)
-            launch_label="python3 -m sglang.srt.weight_cache.daemon"
+            launch_cmd=("${cache_python[@]}" -m "$cache_module")
+            launch_label="${launch_cmd[*]}"
             log_suffix="_wcdaemon"
         else
             DEFAULT_ARGS+=(--weight-cache-mode client)
