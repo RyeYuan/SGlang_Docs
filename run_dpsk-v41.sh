@@ -790,6 +790,7 @@ if [[ "$pd_mode" == prefill ]]; then
     env_vars+=(
         "SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK=1"
         "SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION=1"
+        "SGLANG_LPLB_HIP_SOLVER=device"
     )
 fi
 

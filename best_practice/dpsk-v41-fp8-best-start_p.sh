@@ -1,16 +1,18 @@
 
 # PD disabled
-WEIGHT_CACHE=daemon PYTHONPATH=/home/proj_dpsk-v4/sglang-das/python:$PYTHONPATH EPLB_DISPATCH=lp SGLANG_LPLB_HIP_SOLVER=device \
+PYTHONPATH=/home/proj_dpsk-v4/sglang-das/python:$PYTHONPATH\
+WEIGHT_CACHE=daemon EPLB_DISPATCH=lp \
 EPLB_LOCATION=/home/proj_dpsk-v4/expert_dist/C-r32-ht.pt EPLB_REDUNDANT=32 DSPARK=0 PC_ENABLE=0 \
 PD_MODE=prefill PD_OPEN=0 MOE_MODE=megamoe DSPARK_MOE_MODE=megamoe SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm \
 SGLANG_DSV4_CP_OUTPUT_INPLACE=1 SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE=128 SGLANG_DSV4_HC_BF16X3_MIN_ROWS=128 \
 MAX_RUNNING_REQUESTS=64 MAX_PREFILL_TOKENS=32768 CHUNK_SIZE=32768 MEM_FRACTION_STATIC=0.80 \
-bash /home/scripts/SGlang_Docs/run_dpsk-v41.sh 10015 /model/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head/
+bash /home/scripts/SGlang_Docs/run_dpsk-v41.sh 10015 /module/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head/
 
 # PD enabled
-WEIGHT_CACHE=daemon PYTHONPATH=/home/proj_dpsk-v4/sglang-das/python:$PYTHONPATH EPLB_DISPATCH=lp SGLANG_LPLB_HIP_SOLVER=device \
+PYTHONPATH=/home/proj_dpsk-v4/sglang-das/python:$PYTHONPATH \
+WEIGHT_CACHE=daemon  EPLB_DISPATCH=lp \
 EPLB_LOCATION=/home/proj_dpsk-v4/expert_dist/C-r32-ht.pt EPLB_REDUNDANT=32 DSPARK=1 PC_ENABLE=0 \
 PD_MODE=prefill PD_OPEN=1 MOE_MODE=megamoe DSPARK_MOE_MODE=megamoe SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm \
 SGLANG_DSV4_CP_OUTPUT_INPLACE=1 SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE=128 SGLANG_DSV4_HC_BF16X3_MIN_ROWS=128 \
 MAX_RUNNING_REQUESTS=64 MAX_PREFILL_TOKENS=32768 CHUNK_SIZE=32768 MEM_FRACTION_STATIC=0.80 \
-bash /home/scripts/SGlang_Docs/run_dpsk-v41.sh 10015 /model/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head/
+bash /home/scripts/SGlang_Docs/run_dpsk-v41.sh 10015 /module/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head/

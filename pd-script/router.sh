@@ -27,9 +27,9 @@ resolve_node_ip() {
     fi
     case "$1" in
         "") hostname -I | awk '{print $1}' ;;
-        node2|nmz2|node9|nmz9|\
-        node7|nmz7|node15|nmz15|node18|nmz18|node20|nmz20|node21|nmz21|node22|nmz22|\
-        node26|nmz26|node28|nmz28|node104|nmz104|node105|nmz105|node107|nmz107|node110|nmz110)
+        node2|nmz2|node4|nmz4|node9|nmz9|\
+        node7|nmz7|node15|nmz15|node16|nmz16|node18|nmz18|node20|nmz20|node21|nmz21|node22|nmz22|\
+        node26|nmz26|node28|nmz28|node35|nmz35|node104|nmz104|node105|nmz105|node107|nmz107|node110|nmz110)
             echo "10.16.1.${1//[!0-9]/}" ;;
         sglang2) echo 10.16.1.33 ;;
         *.*.*.*) echo "$1" ;;
