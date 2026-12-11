@@ -193,6 +193,8 @@ Core selectors:
                             Requires PD_MODE=prefill or PD_MODE=decode.
   FAKE_P=0|1                Decode-only fake prefill mode (default: 0). When 1,
                             uses PD parameters with fake transfer.
+  SGLANG_DISAGGREGATION_WAITING_TIMEOUT=N
+                            Real PD decode KV completion deadline in seconds (default: 600).
   SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe|deep_gemm
                             HCU Mega implementation (default: megamoe).
                             deep_gemm requires deepgemm.mega with V4.1 DSpark TopK3.
@@ -691,6 +693,12 @@ env_vars=(
     "NCCL_SOCKET_IFNAME=$net_ifname"
     "GLOO_SOCKET_IFNAME=$net_ifname"
 )
+
+# Decode starts this clock when it publishes destination KV slots. It also
+# covers time spent in the prefill queue for long-context bursts.
+if [[ "$pd_open" == 1 && "$pd_mode" == decode && "$fake_p" == 0 ]]; then
+    env_vars+=("SGLANG_DISAGGREGATION_WAITING_TIMEOUT=${SGLANG_DISAGGREGATION_WAITING_TIMEOUT:-600}")
+fi
 
 # 动态优化点登记处里的环境变量（见文件顶部 OPT-BEGIN 区块）
 for _opt_env in "${OPT_ENV[@]}"; do
