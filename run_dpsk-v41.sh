@@ -932,10 +932,14 @@ case "$weight_cache" in
             HCU_ADAPTER_HOST=none PYTHONPATH="$OPEN_SGLANG_PYTHONPATH" "$OPEN_SGLANG_PYTHON" -S -c \
                 'from importlib.util import find_spec; assert find_spec("hcu_sglang.weight_cache.launcher")' ||
                 die "WEIGHT_CACHE=$weight_cache: HCU plugin weight-cache launcher not available in $OPEN_SGLANG_PYTHONPATH"
+        elif HCU_ADAPTER_HOST=none python3 -c \
+            'from importlib.util import find_spec; assert find_spec("hcu_sglang.weight_cache.launcher")' 2>/dev/null; then
+            cache_python=(env HCU_ADAPTER_HOST=sglang "SGLANG_PLUGINS=${SGLANG_PLUGINS:-hcu}" python3)
+            cache_module=hcu_sglang.weight_cache
         else
             cache_python=(python3)
             cache_module=sglang.srt.weight_cache.daemon
-            python3 -c 'import importlib.util; assert importlib.util.find_spec("sglang.srt.weight_cache.extra_state")' ||
+            HCU_ADAPTER_HOST=none python3 -c 'import importlib.util; assert importlib.util.find_spec("sglang.srt.weight_cache.extra_state")' ||
                 die "WEIGHT_CACHE=$weight_cache requires the HCU plugin environment or a framework with channel-FP8 weight-cache support"
         fi
         if [[ "$weight_cache" == daemon ]]; then
