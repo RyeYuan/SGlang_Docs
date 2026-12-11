@@ -35,7 +35,11 @@ if [[ -z "${profile}" ]]; then
         curl -sf -m 2 http://127.0.0.1:30000/health >/dev/null 2>&1
     }; then
         profile=pd
-    elif [[ "${PD_MODE:-prefill}" == decode ]]; then
+    elif [[ "${PD_MODE:-}" == decode ]] || [[ "${BASE_URL:-}" == *":10016"* ]] || {
+        [[ -z "${BASE_URL:-}" && -z "${PD_MODE:-}" ]] &&
+        ! curl -sf -m 2 http://127.0.0.1:10015/health >/dev/null 2>&1 &&
+        curl -sf -m 2 http://127.0.0.1:10016/health >/dev/null 2>&1
+    }; then
         profile=decode
     else
         probe_model=${MODEL:-/module/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head/}
@@ -70,7 +74,7 @@ case "${profile}" in
         BASE_URL=${BASE_URL:-http://127.0.0.1:10016}
         BENCH_API=${BENCH_API:-completions}
         SAVE_ROOT=${SAVE_ROOT:-./results_fakep}
-        cases=("4096 256 0 8 16 32 64 128")
+        cases=("112640 1024 0 16 32 48 64 80")
         ;;
     *) echo "Unknown BENCH_PROFILE: ${profile}" >&2; exit 2 ;;
 esac
@@ -96,6 +100,40 @@ except Exception:
     fi
 fi
 TOKENIZER_PATH=${TOKENIZER_PATH:-${MODEL}}
+
+fake_prefill=${FAKE_PREFILL:-}
+if [[ -z "${fake_prefill}" ]]; then
+    disagg_mode=$(
+        curl -sf -m 3 "${BASE_URL%/}/get_model_info" 2>/dev/null | python3 -S -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("disaggregation_mode") or "")
+except Exception:
+    pass
+' 2>/dev/null || true
+    )
+    if [[ "${disagg_mode}" == "decode" ]]; then
+        fake_prefill=1
+    else
+        fake_prefill=0
+    fi
+fi
+
+hcu_num=${HCU_NUM:-}
+if [[ -z "${hcu_num}" ]]; then
+    hcu_num=$(
+        curl -sf -m 3 "${BASE_URL%/}/server_info" 2>/dev/null | python3 -S -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    tp = int(d.get("tp_size") or 0)
+    dp = int(d.get("dp_size") or 1)
+    print(max(tp, dp) if tp else "")
+except Exception:
+    pass
+' 2>/dev/null || true
+    )
+fi
 
 if (( $# )); then
     cases=("$@")
@@ -130,14 +168,14 @@ run_case() {
     fi
 
     local namespace="bcg-${input_len}-${concurrency}"
-    if [[ ${profile} == prefill || ${profile} == pd ]]; then
-        # Distinct runs must not warm each other's random suffixes.
+    if [[ ${profile} == prefill || ${profile} == pd || ${profile} == decode ]]; then
+        # Distinct runs must not collide in JSON report lookup or warm random suffixes.
         namespace="bcg-${RUN_TS}-${input_len}-${cache_hit}-${concurrency}"
     fi
     local case_name="in${input_len}_out${output_len}_hit${cache_hit}_np${concurrency}"
     local case_save_root="${SAVE_ROOT}/${case_name}"
     if [[ ${DRY_RUN:-0} == 1 ]]; then
-        echo "profile=${profile} api=${BENCH_API} url=${BASE_URL} model=${MODEL} input=${input_len} output=${output_len} hit=${cache_hit} concurrency=${concurrency} num_prompts=${num_prompts}"
+        echo "profile=${profile} api=${BENCH_API} url=${BASE_URL} model=${MODEL} fake_prefill=${fake_prefill} input=${input_len} output=${output_len} hit=${cache_hit} concurrency=${concurrency} num_prompts=${num_prompts}"
         return
     fi
     mkdir -p "${case_save_root}" "$(dirname "${CSV_PATH}")"
@@ -151,8 +189,11 @@ run_case() {
     echo "===================================================="
 
     local -a transport_args=()
-    if [[ ${profile} == prefill || ${profile} == pd ]]; then
+    if [[ ${profile} == prefill || ${profile} == pd || ${profile} == decode ]]; then
         transport_args+=(--fresh-http-connections --prompt-seed-namespace "bcg-${input_len}-${cache_hit}-${concurrency}")
+    fi
+    if [[ ${fake_prefill} == 1 ]]; then
+        transport_args+=(--fake-prefill)
     fi
     python3 "$(dirname "${BASH_SOURCE[0]}")/bcg_prefix_cache_benchmark.py" \
         --api "${BENCH_API}" \
@@ -175,13 +216,13 @@ run_case() {
         --save-path "${case_save_root}" \
         --csv-path "${CSV_PATH}"
 
-    if [[ ${profile} == prefill || ${profile} == pd ]]; then
-        python3 -S - "${case_save_root}" "${namespace}" "${num_prompts}" <<'PYRESULT'
+    if [[ ${profile} == prefill || ${profile} == pd || ${profile} == decode ]]; then
+        python3 -S - "${case_save_root}" "${namespace}" "${num_prompts}" "${hcu_num}" <<'PYRESULT'
 import json
 import sys
 from pathlib import Path
 
-root, namespace, expected = sys.argv[1:]
+root, namespace, expected, hcu_num = sys.argv[1:]
 rows = []
 for report in Path(root).glob("*_prefix_cache_benchmark.json"):
     data = json.loads(report.read_text())
@@ -196,11 +237,13 @@ if row["total_input_tokens"] != row["input"] * int(expected) or row["total_gener
     raise SystemExit(f"Token totals differ from the requested shape for {namespace}")
 in_tps = row["total_input_tokens"] / row["duration_s"]
 out_tps = row["total_generated_tokens"] / row["duration_s"]
+per_card = f" ({out_tps / int(hcu_num):.2f} tok/s/card)" if hcu_num.isdigit() and int(hcu_num) > 0 else ""
 print(
     f"Input throughput: {in_tps:.2f} tok/s | "
-    f"Output throughput: {out_tps:.2f} tok/s | "
+    f"Output throughput: {out_tps:.2f} tok/s{per_card} | "
     f"Mean TTFT: {row['mean_ttft_ms']:.2f} ms | "
     f"Mean TPOT: {row['mean_tpot_ms']:.2f} ms | "
+    f"P95 TPOT: {row['p95_tpot_ms']:.2f} ms | "
     f"Mean E2E: {row['mean_e2e_latency_ms']:.2f} ms"
 )
 PYRESULT

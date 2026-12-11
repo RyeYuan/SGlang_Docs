@@ -730,7 +730,7 @@ if [[ "$pd_open" == 1 ]]; then
 fi
 if [[ "$fake_p" == 1 ]]; then
     env_vars+=(
-        "SGLANG_SIMULATE_ACC_LEN=3.5"
+        "SGLANG_SIMULATE_ACC_LEN=4"
         "SGLANG_SIMULATE_ACC_METHOD=match-expected"
         "SGLANG_RAGGED_VERIFY_MODE=static"
     )
@@ -806,6 +806,7 @@ if [[ "$pd_mode" == decode ]]; then
         "DEEPEP_ENABLE_LL_LAYERED_OPT=1"
         "ROCSHMEM_DISABLE_HDP_FLUSH=1"
         "SGLANG_OPT_DSV41_SMALL_OP_FUSION=1"
+        "SGLANG_HCU_SHARED_COMBINE_OVERLAP=1"
         # "SGLANG_DSPARK_TARGET_LM_HEAD_VP_SIZE=$dp_size"
     )
 fi
@@ -917,6 +918,14 @@ if (( ${#OPT_ARGS[@]} > 0 )); then
     done
 fi
 
+tokenizer_worker_num=${TOKENIZER_WORKER_NUM:-}
+if [[ -z "$tokenizer_worker_num" && "$pd_mode" == decode ]]; then
+    tokenizer_worker_num=4
+fi
+if [[ "${WEIGHT_CACHE:-off}" != daemon && -n "$tokenizer_worker_num" && "$tokenizer_worker_num" != 1 ]]; then
+    DEFAULT_ARGS+=(--tokenizer-worker-num "$tokenizer_worker_num")
+fi
+
 # Weight cache: the daemon takes the very argument list the service gets, so
 # both are derived here from one DEFAULT_ARGS.
 weight_cache=${WEIGHT_CACHE:-off}
@@ -946,6 +955,18 @@ case "$weight_cache" in
             launch_cmd=("${cache_python[@]}" -m "$cache_module")
             launch_label="${launch_cmd[*]}"
             log_suffix="_wcdaemon"
+            if (( is_multi_node )); then
+                wc_dist_init_method=${WEIGHT_CACHE_DIST_INIT_METHOD:-}
+                if [[ -z "$wc_dist_init_method" ]]; then
+                    wc_host=${dist_init_addr%:*}
+                    wc_base_port=${dist_init_addr##*:}
+                    [[ -n "$wc_host" && "$wc_base_port" =~ ^[0-9]+$ ]] ||
+                        die "WEIGHT_CACHE=daemon with NNODES=$nnodes requires a valid host:port in DIST_INIT_ADDR (got: ${dist_init_addr:-empty})"
+                    wc_dist_port=${WEIGHT_CACHE_DIST_PORT:-$((wc_base_port + 100))}
+                    wc_dist_init_method="tcp://${wc_host}:${wc_dist_port}"
+                fi
+                DEFAULT_ARGS+=(--dist-init-method "$wc_dist_init_method")
+            fi
         else
             DEFAULT_ARGS+=(--weight-cache-mode client)
         fi

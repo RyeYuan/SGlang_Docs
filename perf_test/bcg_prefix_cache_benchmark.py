@@ -262,6 +262,13 @@ def detokenize_to_str(token_id_list: list[int], tokenizer_path: str) -> str:
     return tokenizer.decode(token_id_list)
 
 
+def _apply_fake_prefill(payload: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "fake_prefill", False):
+        payload["bootstrap_host"] = "2.2.2.2"
+        payload["bootstrap_room"] = (uuid.uuid4().int & ((1 << 63) - 1)) or 1
+    return payload
+
+
 def completion_payload(
     args: argparse.Namespace,
     prompt: str | list[int],
@@ -269,7 +276,7 @@ def completion_payload(
 ) -> dict[str, Any]:
     """构造 OpenAI completions 兼容请求体。"""
 
-    return {
+    return _apply_fake_prefill({
         "model": args.model,
         "stream": True,
         "max_tokens": output_len,
@@ -278,7 +285,7 @@ def completion_payload(
         "prompt": prompt,
         "ignore_eos": args.ignore_eos,
         "stream_options": {"include_usage": True},
-    }
+    }, args)
 
 
 def generate_payload(
@@ -301,7 +308,7 @@ def generate_payload(
         payload["text"] = prompt
     else:
         payload["input_ids"] = prompt
-    return payload
+    return _apply_fake_prefill(payload, args)
 
 
 def extract_text_delta(chunk_dict: dict[str, Any]) -> str:
@@ -1098,6 +1105,11 @@ def parse_args() -> argparse.Namespace:
         choices=("completions", "generate"),
         default="completions",
         help="目标接口：completions (/v1/completions) 或 generate (/generate，支持 PD router 传 input_ids)",
+    )
+    parser.add_argument(
+        "--fake-prefill",
+        action="store_true",
+        help="为 PD decode fake-prefill 注入 bootstrap_host=2.2.2.2 与唯一 bootstrap_room",
     )
     parser.add_argument("--base-url", type=str, default="http://127.0.0.1:8080", help="OpenAI 兼容服务地址")
     parser.add_argument("--model", type=str, default="DeepSeek-V3", help="请求体中的 model 字段")
