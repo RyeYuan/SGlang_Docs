@@ -335,10 +335,12 @@ resolve_ip() {
         return
     fi
     case "$host_arg" in
+        node4) echo 13.13.2.4 ;;
         node18) echo 13.13.2.18 ;;
         node20) echo 13.13.2.20 ;;
         node22) echo 13.13.2.22 ;;
         node26) echo 13.13.2.26 ;;
+        node35) echo 13.13.2.35 ;;
         node104) echo 12.12.12.104 ;;
         node105) echo 12.12.12.105 ;;
         node107) echo 12.12.12.107 ;;
@@ -356,7 +358,7 @@ resolve_network_interface() {
         return
     fi
     case "$1" in
-        nmz26|nmz20|nmz22|nmz21|nmz18|nmz15|nmz28) echo ens66f1np1 ;;
+        nmz4|nmz26|nmz20|nmz22|nmz21|nmz18|nmz15|nmz28|nmz35) echo ens66f1np1 ;;
         nmz7) echo ens61f1np1 ;;  # rail 2 (13.13.2.7); its ens66f1np1 is rail 4
         nmz105|nmz107|nmz104|nmz110) echo ens65f0np0 ;;
         sglang5) echo eth0 ;;
@@ -706,6 +708,11 @@ if (( is_multi_node )) || [[ "$pd_mode" != none ]]; then
         "NCCL_IB_HCA=$IB_DEVICES"
         "ROCSHMEM_MAX_NUM_CONTEXTS=48"
     )
+fi
+# DeepEP's rocSHMEM GDA opens its own RDMA queue pairs. On split RoCE
+# fabrics all ranks must use devices on the same reachable rail.
+if (( is_multi_node )) && { [[ "$moe_mode" == deepep ]] || [[ "$dspark_enable" == 1 && "$dspark_moe_mode" == deepep ]]; }; then
+    env_vars+=("ROCSHMEM_ALLOWED_IBV_DEVICES=${ROCSHMEM_ALLOWED_IBV_DEVICES:-$IB_DEVICES}")
 fi
 # Disaggregation transport only. A PD_OPEN=0 prefill/decode run has no peer
 # to transfer to, so the mooncake/UCX settings would be dead configuration.
