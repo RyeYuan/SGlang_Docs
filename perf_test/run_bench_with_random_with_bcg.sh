@@ -1,6 +1,11 @@
 #!/bin/bash
 # Random token + BCG prefix-cache benchmark runner (supports PD router /generate and single-node /v1/completions).
 # Row format: "input_tokens output_tokens cache_hit_pct concurrency [concurrency ...]"
+# Release runs after sourcing /opt/open-sglang/env.sh:
+# BENCH_PROFILE=prefill BENCH_API=generate bash run_bench_with_random_with_bcg.sh
+# BENCH_PROFILE=decode FAKE_PREFILL=1 HCU_NUM=8 bash run_bench_with_random_with_bcg.sh
+# Set HCU_NUM=16 on the EP16 leader. Add DECODE_CASES=110k for the extra sweep.
+# For 90% requested prefix reuse start P with PC_ENABLE=1 and set PREFILL_CACHE_HIT=90.
 # Override cases via:
 #   1) Editing DEFAULT_PD_CASES below
 #   2) Positional args: bash run_bench_with_random_with_bcg.sh "4096 16 0 4 8" "51200 1 0 4"
@@ -65,6 +70,7 @@ case "${profile}" in
         SAVE_ROOT=${SAVE_ROOT:-./results_prefill}
         # Select 90 on a prefix-cache-enabled service for the warm-prefix sheet rows.
         hit=${PREFILL_CACHE_HIT:-0}
+        # Final sheet: 4K, 50K, 64K, 128K x seven concurrency levels.
         cases=()
         for input in 4096 51200 65536 131072; do
             cases+=("${input} 1 ${hit} 4 8 16 32 64 128 512")
@@ -72,9 +78,26 @@ case "${profile}" in
         ;;
     decode)
         BASE_URL=${BASE_URL:-http://127.0.0.1:10016}
-        BENCH_API=${BENCH_API:-completions}
+        BENCH_API=${BENCH_API:-generate}  # /generate returns spec_accept_length
         SAVE_ROOT=${SAVE_ROOT:-./results_fakep}
-        cases=("112640 1024 0 16 32 48 64 80")
+        # Final sheet uses global concurrency. For the additional 110K sweep,
+        # compare both equal per-DP loads and equal global concurrency.
+        case "${DECODE_CASES:-sheet}" in
+            sheet)
+                cases=()
+                for input in 4096 51200 65536 131072; do
+                    cases+=("$input 1024 0 8 16 32 64 128 256")
+                done
+                ;;
+            110k)
+                case "${HCU_NUM:-8}" in
+                    8)  cases=("112640 1024 0 8 16 24 32 40 48 64 80") ;;
+                    16) cases=("112640 1024 0 16 32 48 64 80") ;;
+                    *) echo "110k requires HCU_NUM=8 or 16" >&2; exit 2 ;;
+                esac
+                ;;
+            *) echo "Expected DECODE_CASES=sheet|110k" >&2; exit 2 ;;
+        esac
         ;;
     *) echo "Unknown BENCH_PROFILE: ${profile}" >&2; exit 2 ;;
 esac
@@ -245,6 +268,7 @@ print(
     f"Mean TPOT: {row['mean_tpot_ms']:.2f} ms | "
     f"P95 TPOT: {row['p95_tpot_ms']:.2f} ms | "
     f"Mean E2E: {row['mean_e2e_latency_ms']:.2f} ms"
+    + (f" | Accept length: {row['mean_accept_length']:.3f}" if "mean_accept_length" in row else "")
 )
 PYRESULT
     fi

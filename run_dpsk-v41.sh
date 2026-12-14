@@ -102,8 +102,26 @@ source "$(dirname "${BASH_SOURCE[0]}")/pd-script/network-common.sh" || exit 1
 # ---- 20261124 Optimizations(switch to 'main' branch) ----
 ##arg --enable-encoder-swa-bounded-replay, work only in real PD disaggregation prefill and decode, or standalone prefill but only single batch
 #
-##arg --cuda-graph-backend-decode disabled
-##arg --enable-cp-decode-attn-tp
+# ---- 20261212 Optimizations (plugin release 0.5.22) ----
+# source /opt/open-sglang/env.sh
+# MODEL=/module/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head/
+# Start each daemon first. Repeat the same command with WEIGHT_CACHE=client
+# after all ranks report ready. Stop both processes before changing topology.
+# V41_PROFILE=single-p WEIGHT_CACHE=daemon bash run_dpsk-v41.sh 10015 "$MODEL"
+# V41_PROFILE=ep8 WEIGHT_CACHE=daemon bash run_dpsk-v41.sh 10016 "$MODEL"
+# V41_PROFILE=ep16 WEIGHT_CACHE=daemon bash run_dpsk-v41.sh 10016 "$MODEL" 0 node4
+# On nmz35 use 1 node4. EP16 uses the nmz4/35 NIC map, not a portable default.
+# Single P: EPLB_DISPATCH=lp, DSPARK=0, PC_ENABLE=0 (use 1 for the warm-prefix suite).
+# Prefill CP: SGLANG_DSV4_CP_OUTPUT_INPLACE=1, SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE=128,
+# SGLANG_DSV4_HC_BF16X3_MIN_ROWS=128. Real P keeps PD_OPEN=1 DSPARK=1 and LayerSplit.
+# EP8: MOE_MODE=megamoe DSPARK_MOE_MODE=megamoe, SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm.
+# EP16: MOE_MODE=deepep DSPARK_MOE_MODE=deepep. SGLANG_HCU_DEEPEP_DECODE_RAILS selects
+# the ordered DeepEP ports independently from NCCL/Mooncake. Both nodes must match.
+# Fake D: FAKE_P=1 selects decode disaggregation, static verify and simulated
+# acceptance length 4. EP8 uses MegaMoE. EP16 uses DeepEP with eight matched
+# rails and shared DSpark layout. Override the latter with
+# SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT=0 on both nodes to compare.
+# Without V41_PROFILE the existing explicit launch settings still apply.
 #
 # <<< OPT-END
 #
@@ -118,6 +136,31 @@ while IFS= read -r _opt_line; do
 done < <(sed -n '/^# >>> OPT-BEGIN$/,/^# <<< OPT-END$/p' "${BASH_SOURCE[0]}")
 
 # export PYTHONPATH=/home/proj_dpsk-v4/sglang-das/python:${PYTHONPATH:-}
+
+case "${V41_PROFILE:-}" in
+    "") ;;
+    single-p|ep8|ep16)
+        EPLB_REDUNDANT=32
+        EPLB_LOCATION=/home/proj_dpsk-v4/expert_dist/C-r32-ht.pt
+        SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm
+        HCU_NUM=8 NNODES=1 MOE_MODE=megamoe
+        if [[ "$V41_PROFILE" == single-p ]]; then
+            PD_MODE=prefill PD_OPEN=0 FAKE_P=0 DSPARK=0 EPLB_DISPATCH=lp
+            MAX_RUNNING_REQUESTS=64 MAX_PREFILL_TOKENS=32768 CHUNK_SIZE=32768 MEM_FRACTION_STATIC=0.80
+        else
+            PD_MODE=decode PD_OPEN=1 FAKE_P=1 DSPARK=1 PC_ENABLE=0 EPLB_DISPATCH=static
+            MAX_RUNNING_REQUESTS=256 MEM_FRACTION_STATIC=0.85
+            if [[ "$V41_PROFILE" == ep16 ]]; then
+                HCU_NUM=16 NNODES=2 MOE_MODE=deepep
+                EPLB_LOCATION=/home/proj_dpsk-v4/expert_dist/eplb_decode_ep16_r32.pt
+                : "${IB_DEVICES:=mlx5_1}"
+            fi
+        fi
+        DSPARK_MOE_MODE=$MOE_MODE
+        : "${IB_DEVICES:=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_8}"
+        ;;
+    *) echo "Expected V41_PROFILE=single-p|ep8|ep16" >&2; exit 2 ;;
+esac
 
 readonly DEEPEP_CONFIG=/home/proj_dpsk-v4/configs/deepep_IntraConfig.json
 # Pick the RDMA NIC by fabric, not by its mlx5_N name (RoCE v2 GID index 3):
@@ -805,6 +848,9 @@ if [[ "$pd_mode" == prefill ]]; then
     env_vars+=(
         "SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK=1"
         "SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION=1"
+        "SGLANG_DSV4_CP_OUTPUT_INPLACE=${SGLANG_DSV4_CP_OUTPUT_INPLACE:-1}"
+        "SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE=${SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE:-128}"
+        "SGLANG_DSV4_HC_BF16X3_MIN_ROWS=${SGLANG_DSV4_HC_BF16X3_MIN_ROWS:-128}"
         "SGLANG_LPLB_HIP_SOLVER=device"
     )
 fi
@@ -815,8 +861,13 @@ if [[ "$pd_mode" == decode ]]; then
         "ROCSHMEM_DISABLE_HDP_FLUSH=1"
         "SGLANG_OPT_DSV41_SMALL_OP_FUSION=1"
         "SGLANG_HCU_SHARED_COMBINE_OVERLAP=1"
-        # "SGLANG_DSPARK_TARGET_LM_HEAD_VP_SIZE=$dp_size"
     )
+    if [[ "${V41_PROFILE:-}" == ep16 ]]; then
+        env_vars+=(
+            "SGLANG_HCU_DEEPEP_DECODE_RAILS=${SGLANG_HCU_DEEPEP_DECODE_RAILS-mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_8,mlx5_9}"
+            "SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT=${SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT:-1}"
+        )
+    fi
 fi
 
 echo "---- Current Env Variables Setup ------"

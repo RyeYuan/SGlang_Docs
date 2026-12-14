@@ -1,6 +1,7 @@
 
 # PD disabled
-PYTHONPATH=/home/proj_dpsk-v4/sglang-das/python:$PYTHONPATH\
+PYTHONPATH=/home/proj_dpsk-v4/sglang-das/python:$PYTHONPATH \
+IB_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_8 \
 WEIGHT_CACHE=daemon EPLB_DISPATCH=lp \
 EPLB_LOCATION=/home/proj_dpsk-v4/expert_dist/C-r32-ht.pt EPLB_REDUNDANT=32 DSPARK=0 PC_ENABLE=0 \
 PD_MODE=prefill PD_OPEN=0 MOE_MODE=megamoe DSPARK_MOE_MODE=megamoe SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm \
@@ -10,7 +11,8 @@ bash /home/scripts/SGlang_Docs/run_dpsk-v41.sh 10015 /module/DeepSeek-V4.1-Flash
 
 # PD enabled
 PYTHONPATH=/home/proj_dpsk-v4/sglang-das/python:$PYTHONPATH \
-WEIGHT_CACHE=daemon  EPLB_DISPATCH=lp \
+IB_DEVICES=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_8 \
+WEIGHT_CACHE=daemon EPLB_DISPATCH=lp \
 EPLB_LOCATION=/home/proj_dpsk-v4/expert_dist/C-r32-ht.pt EPLB_REDUNDANT=32 DSPARK=1 PC_ENABLE=0 \
 PD_MODE=prefill PD_OPEN=1 MOE_MODE=megamoe DSPARK_MOE_MODE=megamoe SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm \
 SGLANG_DSV4_CP_OUTPUT_INPLACE=1 SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE=128 SGLANG_DSV4_HC_BF16X3_MIN_ROWS=128 \

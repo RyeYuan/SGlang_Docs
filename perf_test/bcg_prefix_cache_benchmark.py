@@ -106,6 +106,8 @@ class RequestResult:
     prompt_tokens: int = 0
     total_tokens: int = 0
     error: str = ""
+    spec_accept_length: float | None = None
+    spec_verify_ct: int | None = None
 
 
 def normalize_cache_hit(value: float) -> float:
@@ -358,13 +360,14 @@ async def single_request(
     end_time = t_start
     generated_events = 0
     prev_completion_tokens = 0
+    last_meta = {}
     itl_values_s: list[float] = []
     usage_data = {
         "prompt_tokens": len(prompt_ids),
         "completion_tokens": 0,
         "total_tokens": len(prompt_ids),
     }
-    buffer = ""
+    buffer = b""
 
     def record_token_event(now: float) -> None:
         nonlocal first_token_time, last_token_time, end_time, generated_events
@@ -381,7 +384,10 @@ async def single_request(
     def process_chunk(chunk_dict: dict[str, Any], now: float, *, count_tokens: bool) -> None:
         nonlocal first_token_time, last_token_time, prev_completion_tokens, usage_data
         if args.api == "generate":
+            nonlocal last_meta
             meta_info = chunk_dict.get("meta_info") or {}
+            if "spec_verify_ct" in meta_info or "spec_accept_length" in meta_info:
+                last_meta = meta_info
             prompt_tokens = int(meta_info.get("prompt_tokens") or len(prompt_ids))
             completion_tokens = int(
                 meta_info.get("completion_tokens") or len(chunk_dict.get("output_ids") or [])
@@ -430,19 +436,12 @@ async def single_request(
 
             async for raw_chunk in response.content.iter_chunked(args.stream_chunk_bytes):
                 now = time.perf_counter()
-                buffer += raw_chunk.decode("utf-8", errors="replace")
-
-                # 一个网络 chunk 里可能包含多条 SSE data，也可能只包含半条。
-                # splitlines(keepends=True) 后，如果最后一行没有换行符，说明它还不完整，
-                # 需要放回 buffer 等下一次网络 chunk 拼完整。
-                lines = buffer.splitlines(keepends=True)
-                if lines and not lines[-1].endswith(("\n", "\r")):
-                    buffer = lines.pop()
-                else:
-                    buffer = ""
-
-                for line in lines:
-                    line = line.strip()
+                # Split SSE framing before UTF-8 decoding. Unicode line separators
+                # inside a JSON string are payload, not event boundaries.
+                lines = (buffer + raw_chunk).split(b"\n")
+                buffer = lines.pop()
+                for raw_line in lines:
+                    line = raw_line.decode("utf-8").strip()
                     if not line or not line.startswith("data:"):
                         continue
                     chunk_str = line[5:].strip()
@@ -452,8 +451,9 @@ async def single_request(
 
                     process_chunk(json.loads(chunk_str), now, count_tokens=True)
 
-            if buffer.strip().startswith("data:"):
-                chunk_str = buffer.strip()[5:].strip()
+            tail = buffer.decode("utf-8").strip()
+            if tail.startswith("data:"):
+                chunk_str = tail[5:].strip()
                 if chunk_str and chunk_str != "[DONE]":
                     process_chunk(
                         json.loads(chunk_str),
@@ -487,6 +487,8 @@ async def single_request(
 
     return RequestResult(
         success=True,
+        spec_accept_length=last_meta.get("spec_accept_length"),
+        spec_verify_ct=last_meta.get("spec_verify_ct"),
         ttft_s=ttft_s,
         tpot_s=tpot_s,
         latency_s=latency_s,
@@ -694,6 +696,10 @@ def summarize_case(
         "completed_requests": len(completed),
         "failed_requests": len(failed),
     }
+    if completed and all(r.spec_accept_length is not None for r in completed):
+        row["mean_accept_length"] = mean([r.spec_accept_length for r in completed])
+    if completed and all(r.spec_verify_ct is not None for r in completed):
+        row["total_verify_ct"] = sum(r.spec_verify_ct for r in completed)
     row["sla_pass"] = evaluate_sla(args, row) if phase == "bench" else "N/A"
     return row
 
