@@ -4,7 +4,7 @@
 # 运行位置: super-node-1 (pod2c1, NODE_RANK=0) & super-node-2 (pod2c2, NODE_RANK=1)
 # 对齐基准:
 #   1. 72CU 超节点实测脚本 (dpsk-v41-int4-72cu.sh)
-#   2. 64CU gfx938 W4A8 调优包 (gemm_dsv41_w4a8_gfx938_64cu_20261117)
+#   2. gfx938 W4A8 Decode GEMM 调优配置
 #   3. SGLang v0.5.22 + hcu_sglang / hcu_adapter (支持 DeepEP / MegaMoE + CUDA Graph + Weight-Cache)
 #
 # 用法示例:
@@ -45,7 +45,7 @@ usage() {
   WEIGHT_CACHE_SOCKET=<PATH>       可选自定义 weight-cache Unix socket 路径
   WEIGHT_CACHE_TIMEOUT=<SECS>      可选 weight-cache 超时时间
   WEIGHT_CACHE_FORCE=0|1           1: daemon 清理旧 socket/.ready 后启动 (默认 0)
-  GEMM_TUNING_ROOT=<DIR>     64CU GEMM 调优包目录 (默认 /home/proj_sglang_open/configs/gemm_dsv41_w4a8_gfx938_64cu_20261117; 传 none 可禁用)
+  GEMM_TUNING_ROOT=<DIR>     GEMM 调优结果目录 (默认 /home/daishiqiang/sglang-ws/1217-ds; 传 none 可禁用)
   FAKE_P=0|1                 1: 启用模拟接受长度 (默认 SGLANG_SIMULATE_ACC_LEN=3.7, match-expected; 默认 0)
   SIMULATE_ACC_LEN=<FLOAT>   直接指定模拟接受长度 (设置且非 0/off 时生效)
   PROFILE_MODE=0|1           0: 正常性能/SLA 模式 (默认); 1: 开启 GPU kernel + cpu_op trace 抓取环境
@@ -150,7 +150,7 @@ ENABLE_DEEP_EP_NORMAL_MNVL=${DEEP_EP_NORMAL_MNVL:-0}                      # 0: �
 DEFAULT_IB_DEVICES="mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9,mlx5_10,mlx5_11,mlx5_12,mlx5_13,mlx5_14,mlx5_15"
 IB_DEVICES=${IB_DEVICES:-$DEFAULT_IB_DEVICES}
 SOCKET_IFNAME=${SOCKET_IFNAME:-roce01}
-DEFAULT_GEMM_TUNING_ROOT="/home/proj_sglang_open/configs/gemm_dsv41_w4a8_gfx938_64cu_20261117"
+DEFAULT_GEMM_TUNING_ROOT="/home/daishiqiang/sglang-ws/1217-ds"
 GEMM_TUNING_ROOT=${GEMM_TUNING_ROOT:-${GEMM_PACKAGE_ROOT:-$DEFAULT_GEMM_TUNING_ROOT}}
 SERVICE_INT8_ALGO_CONFIG=${SERVICE_INT8_ALGO_CONFIG:-${SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG:-}}
 ENGRAM_HOST_TABLE_LAYOUT=${ENGRAM_HOST_TABLE_LAYOUT:-${SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT:-}}
@@ -372,35 +372,28 @@ if [[ "$FAKE_P" == "1" ]] || [[ -n "$SIMULATE_ACC_LEN" && "$SIMULATE_ACC_LEN" !=
     export SGLANG_SIMULATE_ACC_METHOD="${SGLANG_SIMULATE_ACC_METHOD:-match-expected}"
 fi
 
-# --- 64CU gfx938 W4A8 BLAS / INT8 调优包 (固定指向 64CU 包，不使用 72cu 路径也不注入 py3.10 PYTHONPATH) ---
-GEMM_TUNING_DIR="$GEMM_TUNING_ROOT"
-unset GEMM_TUNING_ROOT ROCBLAS_TENSILE_LIBPATH ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH
-unset HIPBLASLT_TENSILE_LIBPATH HIPBLASLT_TUNING_OVERRIDE_FILE
-unset SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG SGLANG_DSV41_INT8_BLASLT_ALGO_CONFIG
-if [[ "$GEMM_TUNING_DIR" != "none" && "$GEMM_TUNING_DIR" != "off" && "$GEMM_TUNING_DIR" != "0" ]]; then
-    for sub in rocblas/library hipblaslt/library; do
-        [[ -d "$GEMM_TUNING_DIR/$sub" ]] || die "Missing 64CU GEMM dir: $GEMM_TUNING_DIR/$sub"
-    done
-    for sub in rocblas/override.csv hipblaslt/tuning.txt service_int8_algo.json wo_a_algo.json; do
-        [[ -s "$GEMM_TUNING_DIR/$sub" ]] || die "Missing 64CU GEMM file: $GEMM_TUNING_DIR/$sub"
-    done
-    export GEMM_TUNING_ROOT="$GEMM_TUNING_DIR"
-    export ROCBLAS_TENSILE_LIBPATH="$GEMM_TUNING_ROOT/rocblas/library"
-    export ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH="$GEMM_TUNING_ROOT/rocblas/override.csv"
-    export HIPBLASLT_TENSILE_LIBPATH="$GEMM_TUNING_ROOT/hipblaslt/library"
-    export HIPBLASLT_TUNING_OVERRIDE_FILE="$GEMM_TUNING_ROOT/hipblaslt/tuning.txt"
-    BUNDLE2604_ALGO="/home/proj_sglang_open/configs/gemm_dsv41_w4a8_gfx938_64cu_dtk2610/service_int8_algo_bundle2604_full.json"
-    if [[ -n "$SERVICE_INT8_ALGO_CONFIG" ]]; then
-        [[ -s "$SERVICE_INT8_ALGO_CONFIG" ]] || die "Missing SERVICE_INT8_ALGO_CONFIG file: $SERVICE_INT8_ALGO_CONFIG"
-        export SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG="$SERVICE_INT8_ALGO_CONFIG"
-    elif [[ "$GEMM_TUNING_ROOT" == "/home/proj_sglang_open/configs/gemm_dsv41_w4a8_gfx938_64cu_20261117" && -s "$BUNDLE2604_ALGO" ]]; then
-        export SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG="$BUNDLE2604_ALGO"
+# --- Decode GEMM ---
+unset ROCBLAS_TENSILE_LIBPATH ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH
+unset HIPBLASLT_TENSILE_LIBPATH HIPBLASLT_TUNING_OVERRIDE_FILE HIPBLASLT_USE_TUNING HIPBLASLT_TUNING_FILE
+unset SGLANG_DSV41_INT8_BLASLT_ALGO_CONFIG SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG
+export SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR=1
+if [[ "$GEMM_TUNING_ROOT" != "none" && "$GEMM_TUNING_ROOT" != "off" && "$GEMM_TUNING_ROOT" != "0" ]]; then
+    export GEMM_TUNING_ROOT
+    export SGLANG_HCU_DSV41_DECODE_GEMM="${SGLANG_HCU_DSV41_DECODE_GEMM:-1}"
+    if [[ -s "$GEMM_TUNING_ROOT/hipblaslt.config" ]]; then
+        # 现场原生调优结果，含 NN INT8 预打包投影。
+        export ROCBLAS_TENSILE_LIBPATH="$GEMM_TUNING_ROOT/rocblas/library_gpu6"
+        export HIPBLASLT_TUNING_OVERRIDE_FILE="$GEMM_TUNING_ROOT/hipblaslt.config"
+        grep -qE '^[[:space:]]*N,N,0,.*i8_r,i8_r,i32_r,i32_r,i32_r,' "$HIPBLASLT_TUNING_OVERRIDE_FILE" || die "hipblaslt.config 缺少 NN INT8 调优结果"
+        export SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG="${SERVICE_INT8_ALGO_CONFIG:-auto}"
     else
-        export SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG="$GEMM_TUNING_ROOT/service_int8_algo.json"
+        # 64CU 实测配置。
+        export ROCBLAS_TENSILE_LIBPATH="$GEMM_TUNING_ROOT/rocblas/library"
+        export HIPBLASLT_TUNING_OVERRIDE_FILE="$GEMM_TUNING_ROOT/hipblaslt/tuning.txt"
+        export SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG="${SERVICE_INT8_ALGO_CONFIG:-$GEMM_TUNING_ROOT/hipblaslt/packed_bs20.json}"
+        [[ -s "$SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG" ]] || die "Missing $SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG"
     fi
-    export SGLANG_DSV41_INT8_BLASLT_ALGO_CONFIG="$GEMM_TUNING_ROOT/wo_a_algo.json"
-else
-    echo "[INT4-Decode] INFO: 64CU GEMM tuning package disabled (GEMM_TUNING_ROOT=$GEMM_TUNING_DIR)." >&2
+    [[ -d "$ROCBLAS_TENSILE_LIBPATH" && -s "$HIPBLASLT_TUNING_OVERRIDE_FILE" ]] || die "Incomplete GEMM tuning directory: $GEMM_TUNING_ROOT"
 fi
 
 # --- [3.4] MoE 后端可配分支 (通过 MOE_MODE=deepep|megamoe 统一切换，均开启 Decode CUDA Graph) ---
