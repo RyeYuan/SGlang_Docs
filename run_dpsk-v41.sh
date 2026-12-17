@@ -9,6 +9,13 @@
 #
 # 需要新增 / 修改「指令」或「环境变量」时，只改下面 OPT-BEGIN 那个登记处。
 
+# Opt-in reference on super-node-{1,2}. Read-only preview unless DRY_RUN=0.
+# V41_PROFILE=ep32-1120 DRY_RUN=1 bash run_dpsk-v41.sh 10016
+# Use ep32 for the independent MegaMoE profile.
+if [[ ${V41_PROFILE:-} == ep32-1120 ]]; then
+    exec bash "$(dirname "${BASH_SOURCE[0]}")/run_ep32_1120.sh" "$@"
+fi
+
 set -o pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/pd-script/network-common.sh" || exit 1
 
@@ -34,7 +41,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/pd-script/network-common.sh" || exit 1
 # >>> OPT-BEGIN
 #
 # ---- Common Optimizations ----
-#env SGLANG_TORCH_PROFILER_DIR=/home/proj_dpsk-v4/profile
+#env SGLANG_TORCH_PROFILER_DIR=/home/proj_sglang/profile
 #env SGLANG_OPT_SWIGLU_CLAMP_FUSION=false
 #env SGLANG_USE_AITER_AG=0
 #env SGLANG_USE_LIGHTOP=1
@@ -53,7 +60,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/pd-script/network-common.sh" || exit 1
 #env SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER=1
 #
 # ---- 20261010 Optimizations ----
-#env ROCBLAS_TENSILE_LIBPATH=/home/proj_dpsk-v4/configs/dpsk-v41-dp8ep8-lib
+#env ROCBLAS_TENSILE_LIBPATH=/home/proj_sglang_open/configs/dpsk-v41-dp8ep8-lib
 # 
 # ---- 20261013 Optimizations ----
 ##arg --enable-single-batch-overlap work only in prefill or ifb but no spec
@@ -77,7 +84,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/pd-script/network-common.sh" || exit 1
 #
 # ---- 20261030 Optimizations ----
 #env SGLANG_HCU_FUSED_MHC_BOUNDARY=1
-##EPLB_LOCATION=/home/proj_dpsk-v4/expert_dist/eplb_fp8_runB64_r32.pt
+##EPLB_LOCATION=/home/proj_sglang_open/expert_dist/eplb_fp8_runB64_r32.pt
 ##EPLB_REDUNDANT=32
 ##SGLANG_LPLB_HIP_SOLVER=device
 ##EPLB_DISPATCH=lp
@@ -93,7 +100,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/pd-script/network-common.sh" || exit 1
 ##env SGLANG_OPT_DSV41_SMALL_OP_FUSION=1, only work in decode, default as 0
 #
 # ---- 20261118 Optimizations ----
-#env HIPBLASLT_TUNING_OVERRIDE_FILE=/home/proj_dpsk-v4/configs/hipblaslt_dpskv41_prefill_1_16384.config
+#env HIPBLASLT_TUNING_OVERRIDE_FILE=/home/proj_sglang_open/configs/hipblaslt_dpskv41_prefill_1_16384.config
 #env SGLANG_HCU_ROCBLAS_NN=1
 #
 # ---- 20261119 Optimizations ----
@@ -109,6 +116,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/pd-script/network-common.sh" || exit 1
 # after all ranks report ready. Stop both processes before changing topology.
 # V41_PROFILE=single-p WEIGHT_CACHE=daemon bash run_dpsk-v41.sh 10015 "$MODEL"
 # V41_PROFILE=ep8 WEIGHT_CACHE=daemon bash run_dpsk-v41.sh 10016 "$MODEL"
+# For single-node 16-HCU supernodes use the following command with daemon, then client.
+# V41_PROFILE=ep16-super WEIGHT_CACHE=daemon bash run_dpsk-v41.sh 10016
+# EP16_SUPER_MOE=deepep selects the single-host DeepEP reference. Rebuild the weight cache when switching.
 # V41_PROFILE=ep16 WEIGHT_CACHE=daemon bash run_dpsk-v41.sh 10016 "$MODEL" 0 node4
 # On nmz35 use 1 node4. EP16 uses the nmz4/35 NIC map, not a portable default.
 # Single P: EPLB_DISPATCH=lp, DSPARK=0, PC_ENABLE=0 (use 1 for the warm-prefix suite).
@@ -123,6 +133,17 @@ source "$(dirname "${BASH_SOURCE[0]}")/pd-script/network-common.sh" || exit 1
 # SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT=0 on both nodes to compare.
 # Without V41_PROFILE the existing explicit launch settings still apply.
 #
+# ---- 20261214 Optimizations (2 x 16 HCU supernode, fake Decode) ----
+# source /opt/open-sglang/env.sh
+# MODEL=/public_models2/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head
+# DRY_RUN=1 V41_PROFILE=ep32 WEIGHT_CACHE=daemon bash run_dpsk-v41.sh 10016 "$MODEL" 0 pod2c1
+# On pod2c2 use rank 1 and the same master. Validate WEIGHT_CACHE=client too.
+# MegaMoE target + draft use DeepGEMM RPC over the fabric. The socket interface
+# is for rendezvous. No EP16 rails or shared layout. Static EP32 placement from 32-rank logical counts.
+# R32 defaults to locality_fair. Set EPLB_REDUNDANT=0 for the historical R0 map.
+# Explicit EPLB_LOCATION="" selects native placement. Match daemon/client options.
+# Decode sweep: BENCH_PROFILE=decode HCU_NUM=32 FAKE_PREFILL=1 DECODE_CASES=ep32-sla
+# MODEL="$MODEL" bash perf_test/run_bench_with_random_with_bcg.sh
 # <<< OPT-END
 #
 #  ---- 以下是解析逻辑，不需要修改 ----
@@ -137,11 +158,35 @@ done < <(sed -n '/^# >>> OPT-BEGIN$/,/^# <<< OPT-END$/p' "${BASH_SOURCE[0]}")
 
 # export PYTHONPATH=/home/proj_dpsk-v4/sglang-das/python:${PYTHONPATH:-}
 
+# Also recognize the explicit fake-D command on these two supernodes.
+if [[ -z ${V41_PROFILE:-} && ${HCU_NUM:-} == 32 && ${PD_MODE:-} == decode && ${FAKE_P:-0} == 1 ]]; then
+    case "$(hostname -s)" in pod2c1|pod2c2) V41_PROFILE=ep32 ;; esac
+fi
 case "${V41_PROFILE:-}" in
     "") ;;
-    single-p|ep8|ep16)
+    ep32)
+        HCU_NUM=32 NNODES=${NNODES:-2}
+        PD_MODE=decode PD_OPEN=1 FAKE_P=1 DSPARK=1 PC_ENABLE=0
+        MOE_MODE=${MOE_MODE:-megamoe}
+        DSPARK_MOE_MODE=${DSPARK_MOE_MODE:-megamoe}
+        SGLANG_HCU_MEGA_MOE_RUNTIME=${SGLANG_HCU_MEGA_MOE_RUNTIME:-deep_gemm}
+        MAX_RUNNING_REQUESTS=${MAX_RUNNING_REQUESTS:-256}
+        MEM_FRACTION_STATIC=${MEM_FRACTION_STATIC:-0.85}
+        : "${SOCKET_IFNAME:=roce01}" "${IB_DEVICES:=mlx5_0}"
+        # Explicit native placement and custom files keep zero redundancy unless specified.
+        if [[ ! -v EPLB_LOCATION ]]; then
+            : "${EPLB_REDUNDANT:=32}"
+            EPLB_LOCATION="/home/proj_sglang_open/expert_dist/eplb_decode_ep32_r${EPLB_REDUNDANT}.pt"
+        fi
+        : "${EPLB_REDUNDANT:=0}"
+        if [[ -n ${EPLB_LOCATION:-} ]]; then
+            : "${EPLB_DISPATCH:=static}"
+        fi
+        ;;
+    single-p|ep8|ep16|ep16-super)
+        ep16_super_location=${EPLB_LOCATION:-/home/proj_sglang_open/expert_dist/eplb_decode_ep16_r32.pt}
         EPLB_REDUNDANT=32
-        EPLB_LOCATION=/home/proj_dpsk-v4/expert_dist/C-r32-ht.pt
+        EPLB_LOCATION=/home/proj_sglang_open/expert_dist/C-r32-ht.pt
         SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm
         HCU_NUM=8 NNODES=1 MOE_MODE=megamoe
         if [[ "$V41_PROFILE" == single-p ]]; then
@@ -152,17 +197,27 @@ case "${V41_PROFILE:-}" in
             MAX_RUNNING_REQUESTS=256 MEM_FRACTION_STATIC=0.85
             if [[ "$V41_PROFILE" == ep16 ]]; then
                 HCU_NUM=16 NNODES=2 MOE_MODE=deepep
-                EPLB_LOCATION=/home/proj_dpsk-v4/expert_dist/eplb_decode_ep16_r32.pt
+                EPLB_LOCATION=/home/proj_sglang_open/expert_dist/eplb_decode_ep16_r32.pt
                 : "${IB_DEVICES:=mlx5_1}"
+            elif [[ "$V41_PROFILE" == ep16-super ]]; then
+                HCU_NUM=16 NNODES=1 MOE_MODE=${EP16_SUPER_MOE:-megamoe}
+                case "$MOE_MODE" in
+                    megamoe|deepep) ;;
+                    *) echo 'EP16_SUPER_MOE must be megamoe or deepep' >&2; exit 2 ;;
+                esac
+                EPLB_LOCATION=$ep16_super_location
+                : "${IB_DEVICES:=mlx5_0}" "${SOCKET_IFNAME:=roce01}"
+                unset DEEPEP_ENABLE_LL_LAYERED_OPT ROCSHMEM_GDA_RAIL_ONLY ROCSHMEM_ALLOWED_IBV_DEVICES
+                unset SGLANG_HCU_DEEPEP_DECODE_RAILS SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT
             fi
         fi
         DSPARK_MOE_MODE=$MOE_MODE
         : "${IB_DEVICES:=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_8}"
         ;;
-    *) echo "Expected V41_PROFILE=single-p|ep8|ep16" >&2; exit 2 ;;
+    *) echo "Expected V41_PROFILE=single-p|ep8|ep16|ep16-super|ep32" >&2; exit 2 ;;
 esac
 
-readonly DEEPEP_CONFIG=/home/proj_dpsk-v4/configs/deepep_IntraConfig.json
+readonly DEEPEP_CONFIG=/home/proj_sglang_open/configs/deepep_IntraConfig.json
 # Pick the RDMA NIC by fabric, not by its mlx5_N name (RoCE v2 GID index 3):
 #   IB_RAIL=1..8  13.13.<rail>.x  nmz7/15/18/20/21/22/26/28 only (8 rails each)
 #   IB_RAIL=12    12.12.12.x      every host; the only NIC of nmz104/105/107/110
@@ -200,7 +255,11 @@ if [[ -z "${IB_DEVICES:-}" && -z "$default_ib_devices" && -n "$(ib_device_on_rai
 fi
 # Hosts outside these fabrics (sz S*, sglang*) keep the old name-based default.
 readonly IB_DEVICES=${IB_DEVICES:-${default_ib_devices:-mlx5_3}}
-readonly DEFAULT_MODEL_PATH=/module/DeepSeek-V4.1-Flash-Channel-FP8
+if [[ ${V41_PROFILE:-} == ep32 || ${V41_PROFILE:-} == ep16-super ]]; then
+    readonly DEFAULT_MODEL_PATH=/public_models2/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8-wo_a-markov_head-lm_head
+else
+    readonly DEFAULT_MODEL_PATH=/module/DeepSeek-V4.1-Flash-Channel-FP8
+fi
 
 die() {
     echo "ERROR: $*" >&2
@@ -222,6 +281,15 @@ Positional arguments:
               Default: first local IP address.
 
 Core selectors:
+  V41_PROFILE=ep16-super    Single 16-HCU node, fake D, IPC for target and draft.
+  EP16_SUPER_MOE=megamoe|deepep
+                            Single-node ep16-super only. Default megamoe.
+                            Explicit 416-expert R32 maps via EPLB_LOCATION.
+                            Match these settings in the daemon and client.
+                            Rebuild the cache when switching backend or placement.
+  V41_PROFILE=ep32          Supernode fake Decode, 2 x 16 HCUs, MegaMoE RPC.
+                            Use ranks 0 and 1 with the same rank-0 HOST.
+                            pod2c1 / super-node-1 selects 10.243.1.5 on roce01.
   HCU_NUM=8                 Number of HCUs / TP size (default: 8).
   PD_MODE=none|prefill|decode
                             none    Pure TP + DSpark (default, original profile).
@@ -380,6 +448,7 @@ resolve_ip() {
         return
     fi
     case "$host_arg" in
+        pod2c1|super-node-1) echo 10.243.1.5 ;;
         node4) echo 13.13.2.4 ;;
         node18) echo 13.13.2.18 ;;
         node20) echo 13.13.2.20 ;;
@@ -538,9 +607,12 @@ append_prefill_args() {
 
 # D side: DP + EP decode with DP attention and a separate LM head.
 append_decode_args() {
+    if [[ ${V41_PROFILE:-} == ep32 ]]; then
+        DEFAULT_ARGS+=(--attn-dp-size "$dp_size")
+    else
+        DEFAULT_ARGS+=(--dp "$dp_size" --enable-dp-attention)
+    fi
     DEFAULT_ARGS+=(
-        --dp "$dp_size"
-        --enable-dp-attention
         --enable-dp-attention-local-control-broadcast
         --enable-dp-lm-head
         --ep "$tp_size"
@@ -609,7 +681,11 @@ print_command() {
 print_launch_profile() {
     echo "---- Launch Profile ------"
     echo "host=$the_host ip=$ip port=$port model=$model_path"
-    echo "rdma=$IB_DEVICES (IB_RAIL=$IB_RAIL) socket_ifname=$net_ifname"
+    if [[ ${V41_PROFILE:-} == ep32 ]]; then
+        echo "rdma=$IB_DEVICES socket_ifname=$net_ifname MegaMoE peer_memory=rpc"
+    else
+        echo "rdma=$IB_DEVICES (IB_RAIL=$IB_RAIL) socket_ifname=$net_ifname"
+    fi
     echo "HCU_NUM=$tp_size PD_MODE=$pd_mode PD_OPEN=$pd_open FAKE_P=$fake_p DSPARK=$dspark_enable MOE_MODE=$moe_mode PC_ENABLE=$pc_enable"
     echo "SGLANG_HCU_MEGA_MOE_RUNTIME=$hcu_mega_moe_runtime DSPARK_MOE_MODE=$dspark_moe_mode CHUNK_SIZE=$chunk_size"
     echo "DSPARK_BLOCK_SIZE=$dspark_block_size MEM_FRACTION_STATIC=$mem_fraction_static MAX_RUNNING_REQUESTS=$max_running_requests"
@@ -628,6 +704,16 @@ port=${1:-30000}
 model_path=${2:-$DEFAULT_MODEL_PATH}
 rank_id=${3:-0}  # Default multi-node rank; NODE_RANK can override it.
 host_arg=${4:-}
+if [[ ${V41_PROFILE:-} == ep32 ]]; then
+    [[ -n ${NODE_RANK:-${3:-}} ]] || die "EP32 requires explicit node rank 0 or 1"
+    [[ -z ${NODE_RANK:-} || -z ${3:-} || $NODE_RANK == "$3" ]] || die "Conflicting NODE_RANK and RANK_ID"
+    : "${host_arg:=pod2c1}"
+elif [[ ${V41_PROFILE:-} == ep16-super && -z $host_arg ]]; then
+    case "$(hostname -s)" in
+        pod2c1) host_arg=10.243.1.5 ;;
+        pod2c2) host_arg=10.243.1.6 ;;
+    esac
+fi
 ip=$(resolve_ip "$host_arg") || exit $?
 the_host=$(hostname)
 net_ifname=${SOCKET_IFNAME:-$(resolve_network_interface "$the_host")} || exit $?
@@ -683,7 +769,7 @@ pd_decode_dist_port=${PD_DECODE_DIST_PORT:-6244}
 multi_node_dist_port=${DIST_INIT_PORT:-6245}
 local_decode_dist_port=${DECODE_DIST_INIT_PORT:-$((port + 733))}
 expert_dist_mode=${EXPERT_DIST_MODE:-}
-expert_dist_dir=${EXPERT_DIST_DIR:-/home/proj_dpsk-v4/expert_dist}
+expert_dist_dir=${EXPERT_DIST_DIR:-/home/proj_sglang_open/expert_dist}
 expert_dist_buffer=${EXPERT_DIST_BUFFER:-1000}
 eplb_location=${EPLB_LOCATION:-}
 eplb_redundant=${EPLB_REDUNDANT:-0}
@@ -721,10 +807,32 @@ fi
 if [[ "$pd_mode" == prefill && "$pd_open" == 0 && "$dspark_enable" == 1 ]] && (( tp_size > 1 )); then
     die "DSPARK + CP only runs on the PD prefill worker: use PD_OPEN=1 for real PD, or DSPARK=0 for the single-node P profile (prefill-only perf testing)."
 fi
+if [[ ${V41_PROFILE:-} == ep32 ]]; then
+    [[ "$nnodes" == 2 ]] || die "EP32 requires NNODES=2 (16 HCUs per node)"
+    [[ "$moe_mode" == megamoe && "$dspark_moe_mode" == megamoe && "$hcu_mega_moe_runtime" == deep_gemm ]] ||
+        die "EP32 fake Decode requires MegaMoE target and draft with deep_gemm"
+    [[ "$node_rank" == 0 || "$node_rank" == 1 ]] || die "EP32 node rank must be 0 or 1"
+    if [[ "$ip" == 10.243.1.5 ]]; then
+        case "$the_host:$node_rank" in
+            pod2c1:1|pod2c2:0) die "For master pod2c1 use rank 0 on pod2c1 and rank 1 on pod2c2" ;;
+        esac
+    fi
+    require_file "$model_path/config.json" "EP32 model config missing"
+    require_file "$model_path/model.safetensors.index.json" "EP32 weight index missing"
+    [[ "$IB_DEVICES" =~ ^mlx5_[0-9]+(,mlx5_[0-9]+)*$ ]] || die "Expected a comma-separated list of mlx5 devices"
+    IFS=, read -ra ep32_devices <<< "$IB_DEVICES"
+    for dev in "${ep32_devices[@]}"; do
+        grep -qs '^4:' "/sys/class/infiniband/$dev/ports/1/state" || die "Inactive EP32 IB device: $dev"
+    done
+    (( 10#$eplb_redundant % 32 == 0 )) || die "EP32 requires EPLB_REDUNDANT divisible by 32"
+fi
 [[ "$moe_mode" != deepep ]] || require_file "$DEEPEP_CONFIG" "DEEPEP_CONFIG does not exist"
 
 is_multi_node=0
-if (( tp_size > 8 )); then
+if [[ ${V41_PROFILE:-} == ep16-super ]]; then
+    [[ $tp_size == 16 && $nnodes == 1 && $node_rank == 0 && $moe_mode == "$dspark_moe_mode" ]] ||
+        die "ep16-super requires a single 16-HCU node at rank 0 with matching target and draft backends"
+elif (( tp_size > 8 )); then
     is_multi_node=1
     [[ "$nnodes" =~ ^[0-9]+$ ]] && (( nnodes >= 2 )) || die "NNODES must be an integer >= 2 (got: $nnodes)"
     [[ "$node_rank" =~ ^[0-9]+$ ]] && (( node_rank < nnodes )) || die "NODE_RANK/RANK_ID must be in [0, $((nnodes - 1))] (got: $node_rank)"
@@ -745,6 +853,13 @@ fi
 
 # 动态优化点登记处里的环境变量（见文件顶部 OPT-BEGIN 区块）
 for _opt_env in "${OPT_ENV[@]}"; do
+    if [[ ${V41_PROFILE:-} == ep32 ]]; then
+        # The supernode image has no nmz DP8/EP8 tuning bundle.
+        case "$_opt_env" in
+            ROCBLAS_TENSILE_LIBPATH=*|HIPBLASLT_TUNING_OVERRIDE_FILE=*) continue ;;
+            SGLANG_TORCH_PROFILER_DIR=*) _opt_env="SGLANG_TORCH_PROFILER_DIR=${SGLANG_TORCH_PROFILER_DIR:-/tmp}" ;;
+        esac
+    fi
     env_vars+=("$_opt_env")
 done
 
@@ -857,11 +972,43 @@ fi
 
 if [[ "$pd_mode" == decode ]]; then
     env_vars+=(
-        "DEEPEP_ENABLE_LL_LAYERED_OPT=1"
         "ROCSHMEM_DISABLE_HDP_FLUSH=1"
         "SGLANG_OPT_DSV41_SMALL_OP_FUSION=1"
         "SGLANG_HCU_SHARED_COMBINE_OVERLAP=1"
     )
+    if [[ ${V41_PROFILE:-} == ep32 ]]; then
+        if [[ $eplb_dispatch == static && $eplb_redundant != 0 ]]; then
+            env_vars+=("HCU_PLUGIN_EP_STATIC_DISPATCH_POLICY=${HCU_PLUGIN_EP_STATIC_DISPATCH_POLICY:-locality_fair}")
+        fi
+        # Clear inherited EP16 transport options before either process imports DeepEP.
+        unset DEEPEP_ENABLE_LL_LAYERED_OPT ROCSHMEM_GDA_RAIL_ONLY ROCSHMEM_ALLOWED_IBV_DEVICES
+        unset SGLANG_HCU_DEEPEP_DECODE_RAILS SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT
+        env_vars+=(
+            # Cold HCU imports can outlive Uvicorn's 10 s worker probe.
+            "SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT=${SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT:-180}"
+            "ROCSHMEM_IPC_MNVL=1" "DEEP_EP_NORMAL_MNVL=1"
+            "HIP_BUFFER_EXTRA_SIZE=0" "ROCSHMEM_GDR_DISABLE_XDP=1"
+            "DEEPEP_CPU_TIMEOUT_SECS=300" "HIP_GRAPH_ACCUMULATE_DISPATCH=1"
+            "HIP_GRAPH_USE_CMD_CACHE=0" "DG_MEGA_PEER_MEMORY=rpc"
+        )
+    elif [[ ${V41_PROFILE:-} == ep16-super ]]; then
+        if [[ $moe_mode == megamoe ]]; then
+            env_vars+=("DG_MEGA_PEER_MEMORY=ipc")
+        else
+            # IPC spans this 16-HCU host. The two-node GDA/rail and DSpark
+            # shared-layout options belong exclusively to V41_PROFILE=ep16.
+            unset DG_MEGA_PEER_MEMORY DEEPEP_ENABLE_LL_LAYERED_DEVELOP ROCSHMEM_DISABLE_IPC ROCSHMEM_TOPO_FILE_FORCE
+            env_vars+=(
+                "DEEPEP_ENABLE_LL_LAYERED_OPT=0" "DEEPEP_ENABLE_LL_LAYERED_DEVELOP=0"
+                "ROCSHMEM_IPC_MNVL=1" "DEEP_EP_NORMAL_MNVL=1" "ROCSHMEM_BACKEND=ipc"
+                "ROCSHMEM_GDR_DISABLE_XDP=1" "DEEPEP_CPU_TIMEOUT_SECS=300"
+                "SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT=0"
+            )
+        fi
+        env_vars+=("SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT=${SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT:-180}")
+    else
+        env_vars+=("DEEPEP_ENABLE_LL_LAYERED_OPT=1")
+    fi
     if [[ "${V41_PROFILE:-}" == ep16 ]]; then
         env_vars+=(
             "SGLANG_HCU_DEEPEP_DECODE_RAILS=${SGLANG_HCU_DEEPEP_DECODE_RAILS-mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_8,mlx5_9}"

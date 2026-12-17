@@ -4,13 +4,37 @@
 # Release runs after sourcing /opt/open-sglang/env.sh:
 # BENCH_PROFILE=prefill BENCH_API=generate bash run_bench_with_random_with_bcg.sh
 # BENCH_PROFILE=decode FAKE_PREFILL=1 HCU_NUM=8 bash run_bench_with_random_with_bcg.sh
-# Set HCU_NUM=16 on the EP16 leader. Add DECODE_CASES=110k for the extra sweep.
+# Set HCU_NUM=16 or 32 on the corresponding Decode leader. Add DECODE_CASES=110k for the extra sweep.
+# EP32, 2 x 16 cards. Set MAX_RUNNING_REQUESTS=512 on *both* Decode nodes,
+# then use DECODE_CASES=ep32-capacity for 256..512 in increments of 32.
+# Override EP32_BS_MIN/EP32_BS_MAX for a subset. Sheet settings are unchanged.
 # For 90% requested prefix reuse start P with PC_ENABLE=1 and set PREFILL_CACHE_HIT=90.
 # Override cases via:
 #   1) Editing DEFAULT_PD_CASES below
 #   2) Positional args: bash run_bench_with_random_with_bcg.sh "4096 16 0 4 8" "51200 1 0 4"
 #   3) Env var CASES (newline-delimited rows)
-set -euo pipefail
+# Full HCU Decode profile, one measured wave. Start ALL servers with
+# HIP_GRAPH_ACCUMULATE_DISPATCH=0 HIP_GRAPH_USE_CMD_CACHE=0 and the verbose
+# profiler hook enabled (BCG_VERBOSE_STACK=1) before HIP graph capture.
+# source /opt/open-sglang/env.sh
+# HCU_NUM=32 BCG_TRACE=1 bash run_bench_with_random_with_bcg.sh "112640 1024 0 320"
+# BCG_TRACE_ROOT must be shared by all ranks. BCG_TRACE_STEPS defaults to 8.
+# Use DRY_RUN=1 to preview. Profiled results are not SLA measurements.
+set -eo pipefail
+case "${BCG_TRACE:-0}" in
+    0) ;;
+    1)
+        _bcg_cards=${HCU_NUM:-}
+        if [[ ${DRY_RUN:-0} != 1 ]]; then
+            source /opt/open-sglang/env.sh
+        fi
+        export HCU_NUM="$_bcg_cards"
+        _bcg_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+        exec python3 -S "$_bcg_dir/bcg_hcu_profile.py" "$_bcg_dir/${BASH_SOURCE[0]##*/}" "$@"
+        ;;
+    *) echo 'BCG_TRACE must be 0 or 1' >&2; exit 2 ;;
+esac
+set -u
 
 # ==============================================================================
 # Editable PD test cases (active when BENCH_PROFILE=pd and no CLI/CASES override)
@@ -89,14 +113,39 @@ case "${profile}" in
                     cases+=("$input 1024 0 8 16 32 64 128 256")
                 done
                 ;;
+            ep32-sla)
+                # 110 Ki tokens in, 1 Ki out, 1..8 requests per DP, four waves.
+                [[ ${HCU_NUM:-} == 32 && ${FAKE_PREFILL:-} == 1 ]] || {
+                    echo "ep32-sla requires HCU_NUM=32 FAKE_PREFILL=1" >&2; exit 2
+                }
+                cases=("112640 1024 0 32 64 96 128 160 192 224 256")
+                ;;
+            ep32-capacity)
+                # Total concurrent requests across 32 attention DP ranks.
+                [[ ${HCU_NUM:-} == 32 && ${FAKE_PREFILL:-} == 1 ]] || {
+                    echo "ep32-capacity requires HCU_NUM=32 FAKE_PREFILL=1" >&2; exit 2
+                }
+                ep32_min=${EP32_BS_MIN:-256}
+                ep32_max=${EP32_BS_MAX:-512}
+                [[ $ep32_min =~ ^[1-9][0-9]{0,3}$ && $ep32_max =~ ^[1-9][0-9]{0,3}$ ]] &&
+                    (( ep32_min <= ep32_max && ep32_max <= 1024 && ep32_min % 32 == 0 && ep32_max % 32 == 0 )) || {
+                    echo "EP32_BS_MIN and EP32_BS_MAX must be ascending multiples of 32 in [32,1024]" >&2; exit 2
+                }
+                ep32_row="112640 1024 0"
+                for ((bs = ep32_min; bs <= ep32_max; bs += 32)); do
+                    ep32_row+=" $bs"
+                done
+                cases=("$ep32_row")
+                ;;
             110k)
                 case "${HCU_NUM:-8}" in
                     8)  cases=("112640 1024 0 8 16 24 32 40 48 64 80") ;;
                     16) cases=("112640 1024 0 16 32 48 64 80") ;;
-                    *) echo "110k requires HCU_NUM=8 or 16" >&2; exit 2 ;;
+                    32) cases=("112640 1024 0 32 64 96 128 160") ;;
+                    *) echo "110k requires HCU_NUM=8, 16 or 32" >&2; exit 2 ;;
                 esac
                 ;;
-            *) echo "Expected DECODE_CASES=sheet|110k" >&2; exit 2 ;;
+            *) echo "Expected DECODE_CASES=sheet|110k|ep32-sla|ep32-capacity" >&2; exit 2 ;;
         esac
         ;;
     *) echo "Unknown BENCH_PROFILE: ${profile}" >&2; exit 2 ;;
@@ -185,6 +234,8 @@ run_case() {
     fi
     local num_prompts=$((concurrency * case_multiplier))
 
+    local prefix_dp_size=8
+    if [[ $profile == decode && $hcu_num == 32 ]]; then prefix_dp_size=32; fi
     local prefix_warmup_requests=16
     if [[ "${cache_hit}" == "0" || "${cache_hit}" == "0.0" ]]; then
         prefix_warmup_requests=0
@@ -231,7 +282,7 @@ run_case() {
         --request-multiplier "${case_multiplier}" \
         --http-warmup-requests "${HTTP_WARMUP_REQUESTS}" \
         --case-warmup-repeats "${CASE_WARMUP_REPEATS}" \
-        --prefix-dp-size 8 \
+        --prefix-dp-size "$prefix_dp_size" \
         --prefix-block-size 256 \
         --prefix-align-policy floor \
         --prefix-warmup-requests "${prefix_warmup_requests}" \
