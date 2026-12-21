@@ -170,9 +170,9 @@ case "${V41_PROFILE:-}" in
         MOE_MODE=${MOE_MODE:-megamoe}
         DSPARK_MOE_MODE=${DSPARK_MOE_MODE:-megamoe}
         SGLANG_HCU_MEGA_MOE_RUNTIME=${SGLANG_HCU_MEGA_MOE_RUNTIME:-deep_gemm}
-        MAX_RUNNING_REQUESTS=${MAX_RUNNING_REQUESTS:-256}
+        MAX_RUNNING_REQUESTS=${MAX_RUNNING_REQUESTS:-1024}
         MEM_FRACTION_STATIC=${MEM_FRACTION_STATIC:-0.85}
-        : "${SOCKET_IFNAME:=roce01}" "${IB_DEVICES:=mlx5_0}"
+        : "${SOCKET_IFNAME:=roce01}" "${IB_DEVICES:=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9,mlx5_10,mlx5_11,mlx5_12,mlx5_13,mlx5_14,mlx5_15}"
         # Explicit native placement and custom files keep zero redundancy unless specified.
         if [[ ! -v EPLB_LOCATION ]]; then
             : "${EPLB_REDUNDANT:=32}"
@@ -857,7 +857,7 @@ for _opt_env in "${OPT_ENV[@]}"; do
         # The supernode image has no nmz DP8/EP8 tuning bundle.
         case "$_opt_env" in
             ROCBLAS_TENSILE_LIBPATH=*|HIPBLASLT_TUNING_OVERRIDE_FILE=*) continue ;;
-            SGLANG_TORCH_PROFILER_DIR=*) _opt_env="SGLANG_TORCH_PROFILER_DIR=${SGLANG_TORCH_PROFILER_DIR:-/tmp}" ;;
+            SGLANG_TORCH_PROFILER_DIR=*) _opt_env="SGLANG_TORCH_PROFILER_DIR=${SGLANG_TORCH_PROFILER_DIR:-/home/proj_sglang_open/profile/decode_bench_traces}" ;;
         esac
     fi
     env_vars+=("$_opt_env")
@@ -896,8 +896,8 @@ if [[ "$pd_open" == 1 ]]; then
 fi
 if [[ "$fake_p" == 1 ]]; then
     env_vars+=(
-        "SGLANG_SIMULATE_ACC_LEN=4"
-        "SGLANG_SIMULATE_ACC_METHOD=match-expected"
+        "SGLANG_SIMULATE_ACC_LEN=${SGLANG_SIMULATE_ACC_LEN:-4}"
+        "SGLANG_SIMULATE_ACC_METHOD=${SGLANG_SIMULATE_ACC_METHOD:-match-expected}"
         "SGLANG_RAGGED_VERIFY_MODE=static"
     )
 fi
@@ -975,21 +975,56 @@ if [[ "$pd_mode" == decode ]]; then
         "ROCSHMEM_DISABLE_HDP_FLUSH=1"
         "SGLANG_OPT_DSV41_SMALL_OP_FUSION=1"
         "SGLANG_HCU_SHARED_COMBINE_OVERLAP=1"
+        "SGLANG_HCU_DISABLE_TRITON_SMALL_COPY=${SGLANG_HCU_DISABLE_TRITON_SMALL_COPY:-1}"
+        "SGLANG_HCU_FAST_DSPARK_DRAFT_META=${SGLANG_HCU_FAST_DSPARK_DRAFT_META:-1}"
+        "SGLANG_HCU_DSV4_FAST_DRAFT_METADATA=${SGLANG_HCU_DSV4_FAST_DRAFT_METADATA:-1}"
+        "SGLANG_HCU_FUSE_MEGA_MOE_SHARED_ADD=${SGLANG_HCU_FUSE_MEGA_MOE_SHARED_ADD:-1}"
+        "SGLANG_HCU_FUSED_MHC_MIX_STATS=${SGLANG_HCU_FUSED_MHC_MIX_STATS:-1}"
+        "SGLANG_HCU_DSV41_DECODE_GEMM=${SGLANG_HCU_DSV41_DECODE_GEMM:-1}"
+        "SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER=${SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER:-1}"
+        "SGLANG_OPT_BF16_FP32_GEMM_ALGO=${SGLANG_OPT_BF16_FP32_GEMM_ALGO:-lightop}"
+        "SGLANG_ENABLE_EPLB_BALANCEDNESS_METRIC=${SGLANG_ENABLE_EPLB_BALANCEDNESS_METRIC:-0}"
+        "SGLANG_KVALLOC_KERNEL=${SGLANG_KVALLOC_KERNEL:-0}"
+        "GPU_MAX_HW_QUEUES=${GPU_MAX_HW_QUEUES:-4}"
+        "SGLANG_USE_AITER=${SGLANG_USE_AITER:-0}"
+        "SGLANG_ROCM_USE_AITER_MOE=${SGLANG_ROCM_USE_AITER_MOE:-0}"
     )
+    if [[ "$moe_mode" == megamoe && "$hcu_mega_moe_runtime" == deep_gemm ]]; then
+        env_vars+=(
+            "MEGAMOE_W8A8_DECODE_OPT_ENABLE=${MEGAMOE_W8A8_DECODE_OPT_ENABLE:-1}"
+            "DG_MEGA_DISABLE_RING=${DG_MEGA_DISABLE_RING:-1}"
+            "MEGAMOE_W8A8_DECODE_INTERLEAVE=${MEGAMOE_W8A8_DECODE_INTERLEAVE:-1}"
+            "MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=${MEGAMOE_W8A8_DECODE_COMPACT_CARRIER:-1}"
+        )
+    fi
     if [[ ${V41_PROFILE:-} == ep32 ]]; then
         if [[ $eplb_dispatch == static && $eplb_redundant != 0 ]]; then
-            env_vars+=("HCU_PLUGIN_EP_STATIC_DISPATCH_POLICY=${HCU_PLUGIN_EP_STATIC_DISPATCH_POLICY:-locality_fair}")
+            env_vars+=("HCU_PLUGIN_EP_STATIC_DISPATCH_POLICY=${HCU_PLUGIN_EP_STATIC_DISPATCH_POLICY:-striped}")
         fi
         # Clear inherited EP16 transport options before either process imports DeepEP.
         unset DEEPEP_ENABLE_LL_LAYERED_OPT ROCSHMEM_GDA_RAIL_ONLY ROCSHMEM_ALLOWED_IBV_DEVICES
         unset SGLANG_HCU_DEEPEP_DECODE_RAILS SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT
+        unset CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES GPU_DEVICE_ORDINAL
+        ep32_profile_mode=${PROFILE_MODE:-0}
+        case "$ep32_profile_mode" in
+            1)
+                ep32_hip_accum=0
+                ep32_hip_cmd_cache=0
+                ;;
+            0)
+                ep32_hip_accum=${HIP_GRAPH_ACCUMULATE_DISPATCH:-1}
+                ep32_hip_cmd_cache=${HIP_GRAPH_USE_CMD_CACHE:-1}
+                ;;
+            *) die "Invalid PROFILE_MODE=$ep32_profile_mode (expected: 0|1)" ;;
+        esac
         env_vars+=(
+            "HIP_VISIBLE_DEVICES=$(seq -s, 0 15)"
             # Cold HCU imports can outlive Uvicorn's 10 s worker probe.
             "SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT=${SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT:-180}"
             "ROCSHMEM_IPC_MNVL=1" "DEEP_EP_NORMAL_MNVL=1"
             "HIP_BUFFER_EXTRA_SIZE=0" "ROCSHMEM_GDR_DISABLE_XDP=1"
-            "DEEPEP_CPU_TIMEOUT_SECS=300" "HIP_GRAPH_ACCUMULATE_DISPATCH=1"
-            "HIP_GRAPH_USE_CMD_CACHE=0" "DG_MEGA_PEER_MEMORY=rpc"
+            "DEEPEP_CPU_TIMEOUT_SECS=300" "HIP_GRAPH_ACCUMULATE_DISPATCH=${ep32_hip_accum}"
+            "HIP_GRAPH_USE_CMD_CACHE=${ep32_hip_cmd_cache}" "DG_MEGA_PEER_MEMORY=rpc"
         )
     elif [[ ${V41_PROFILE:-} == ep16-super ]]; then
         if [[ $moe_mode == megamoe ]]; then
@@ -1036,11 +1071,22 @@ DEFAULT_ARGS=(
     --skip-server-warmup
     --mem-fraction-static "$mem_fraction_static"
     --max-running-requests "$max_running_requests"
-    --cuda-graph-max-bs-decode 32
+    --cuda-graph-max-bs-decode "${CUDA_GRAPH_MAX_BS_DECODE:-32}"
     --reasoning-parser auto
     --tool-call-parser auto
     --chunked-prefill-size "$chunk_size"
 )
+if [[ ${V41_PROFILE:-} == ep32 ]]; then
+    DEFAULT_ARGS+=(--load-balance-method "${LOAD_BALANCE_METHOD:-round_robin}")
+    ep32_numa=()
+    while read -r _nid _nbdf; do
+        [[ "$_nid" == "HCU[${#ep32_numa[@]}]" ]] || die "Invalid HCU bus order: $_nid $_nbdf"
+        ep32_numa+=("$(cat "/sys/bus/pci/devices/$_nbdf/numa_node")")
+    done < <(hy-smi --showbus | awk '/HCU\[.*PCI Bus:/{print $1,$5}')
+    if (( ${#ep32_numa[@]} == 16 )); then
+        DEFAULT_ARGS+=(--numa-node "${ep32_numa[@]}")
+    fi
+fi
 append_distributed_init_args
 
 # DSpark drives speculative decoding; without it the service is a plain
