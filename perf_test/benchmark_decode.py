@@ -107,11 +107,16 @@ async def _wait_for_steady_decode(
     bs: int,
     target_wait_s: float,
     timeout_s: float,
+    target_total: int | None = None,
+    label: str = "profile",
 ) -> dict | None:
+    if target_total is None:
+        target_total = bs * dp_size
+    if target_total <= 0:
+        return {"mode": "skipped", "running": 0, "waiting": 0}
     if target_wait_s > 0:
         await asyncio.sleep(target_wait_s)
     loads_url = f"{base_url.rstrip('/')}/v1/loads?include=core"
-    target_total = bs * dp_size
     consecutive = 0
     deadline = time.monotonic() + timeout_s
     loads_supported = True
@@ -145,7 +150,7 @@ async def _wait_for_steady_decode(
     if not loads_supported:
         fallback_wait = max(args.profile_delay, 2.0)
         print(
-            f"[profile] /v1/loads unavailable, waiting {fallback_wait:.2f}s before /start_profile",
+            f"[{label}] /v1/loads unavailable, waiting {fallback_wait:.2f}s before proceeding",
             flush=True,
         )
         await asyncio.sleep(fallback_wait)
@@ -222,8 +227,36 @@ async def single_task(
     output_len: int = 10,
     sleep_time: float = 0,
     if_print: bool = False,
+    wait_steady_bs: int = 0,
+    wait_steady_target_total: int = 0,
+    wait_steady_dp_size: int = 0,
 ):
-    if sleep_time > 0:
+    if wait_steady_bs > 0 and wait_steady_target_total > 0 and args.wait_steady:
+        t_wait_start = time.monotonic()
+        connector_w = aiohttp.TCPConnector(limit=4)
+        timeout_w = aiohttp.ClientTimeout(total=max(args.steady_wait_timeout + 30.0, 120.0))
+        async with aiohttp.ClientSession(
+            connector=connector_w,
+            timeout=timeout_w,
+            trust_env=False,
+        ) as session_w:
+            steady_info = await _wait_for_steady_decode(
+                session_w,
+                args.base_url,
+                dp_size=wait_steady_dp_size or args.dp_size,
+                bs=wait_steady_bs,
+                target_wait_s=sleep_time,
+                timeout_s=args.steady_wait_timeout,
+                target_total=wait_steady_target_total,
+                label="steady",
+            )
+        elapsed_w = time.monotonic() - t_wait_start
+        running_w = (steady_info or {}).get("running", "?")
+        print(
+            f"[steady] bs={wait_steady_bs} reached running={running_w}/{wait_steady_target_total} in {elapsed_w:.2f}s ({(steady_info or {}).get('mode', '?')})",
+            flush=True,
+        )
+    elif sleep_time > 0:
         await asyncio.sleep(sleep_time)
 
     data_template, url = completion_data(
@@ -282,6 +315,8 @@ async def single_task(
 
     ttft = first_token_time - t_start
     tpot = float(np.median(np.array(response_interval)).item()) / 1000.0 if response_interval else 0.0
+    tail_arr = response_interval[len(response_interval) // 2 :] if response_interval else []
+    tail50_ms = float(np.median(np.array(tail_arr)).item()) if tail_arr else 0.0
     comp_tokens = usage_data["completion_tokens"] or (len(response_interval) + (0 if first_token else 1))
     per_token_tpot = (
         max(0.0, last_token_time - first_token_time) / (comp_tokens - 1)
@@ -292,6 +327,7 @@ async def single_task(
     if if_print:
         print(
             f"ttft: {ttft * 1000:.2f} ms, step time: {tpot * 1000:.2f} ms, "
+            f"tail50_step_time: {tail50_ms:.2f} ms, "
             f"per_token_tpot: {per_token_tpot * 1000:.2f} ms, "
             f"output_len: {comp_tokens}, "
             f"len_response_interval = {len(response_interval)}, "
@@ -379,6 +415,9 @@ async def decode_benchmark():
                                     args.target_request_output_length,
                                     args.target_request_wait_time,
                                     if_print=True,
+                                    wait_steady_bs=bs if total_reqs > 1 else 0,
+                                    wait_steady_target_total=(total_reqs - 1) if total_reqs > 1 else 0,
+                                    wait_steady_dp_size=dp_size,
                                 )
                             )
                         )
@@ -528,6 +567,18 @@ if __name__ == "__main__":
     argparser.add_argument("--other-request-output-length", type=int, default=128)
     argparser.add_argument("--target-request-output-length", type=int, default=32)
     argparser.add_argument("--target-request-wait-time", type=float, default=0.1)
+    argparser.add_argument(
+        "--wait-steady",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Wait for background requests to reach steady running state via /v1/loads before sending the target request.",
+    )
+    argparser.add_argument(
+        "--steady-wait-timeout",
+        type=float,
+        default=300.0,
+        help="Max seconds to wait for background requests to reach steady state before sending the target request.",
+    )
     argparser.add_argument("--num-repeats", type=int, default=3)
     argparser.add_argument("--dp-size", type=int, default=1)
     argparser.add_argument(
