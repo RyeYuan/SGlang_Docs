@@ -17,9 +17,8 @@
 #   DRY_RUN=0 MOE_MODE=megamoe WEIGHT_CACHE=daemon bash dpsk-v41-int4-best-start-d.sh
 #   DRY_RUN=0 MOE_MODE=megamoe WEIGHT_CACHE=client bash dpsk-v41-int4-best-start-d.sh
 #   DRY_RUN=shapes MOE_MODE=megamoe bash dpsk-v41-int4-best-start-d.sh
-#   # 64CU SLA 最优高吞吐预设 (MegaMoE INT8-Blk256 + 扩展 KV 容量, ~624 tok/s/card @ TPOT<20ms):
-#   DRY_RUN=0 MOE_MODE=megamoe MEM_FRACTION_STATIC=0.89 CUDA_GRAPH_MAX_BS_DECODE=18 \
-#     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=128 FAKE_P=1 bash dpsk-v41-int4-best-start-d.sh
+#   # 64CU BS=32 最优预设 (MegaMoE MLS + Draft EPLB + mHC tf32 + hybrid GEMM, ~76-77 ms/step):
+#   DRY_RUN=0 FAKE_P=1 bash dpsk-v41-int4-best-start-d.sh
 # ==============================================================================
 set -eo pipefail
 ulimit -c 0
@@ -46,9 +45,12 @@ usage() {
   WEIGHT_CACHE_TIMEOUT=<SECS>      可选 weight-cache 超时时间
   WEIGHT_CACHE_FORCE=0|1           1: daemon 清理旧 socket/.ready 后启动 (默认 0)
   SGLANG_HCU_DSV41_DECODE_GEMM=blas|hybrid  默认 hybrid，仅对选中的尺寸启用手写 GEMM，blas 使用调优后的 BLAS
-  GEMM_TUNING_ROOT=<DIR>     GEMM 调优结果目录 (默认 /home/daishiqiang/sglang-ws/1218-bs32; 传 none 可禁用)
+  GEMM_TUNING_ROOT=<DIR>     GEMM 调优结果目录 (默认 /home/daishiqiang/sglang-ws/gemm_1221_64cu/result; 传 none 可禁用)
   FAKE_P=0|1                 1: 启用模拟接受长度 (默认 SGLANG_SIMULATE_ACC_LEN=3.7, match-expected; 默认 0)
   EP_STATIC_DISPATCH_POLICY=<POLICY>   Static 专家副本策略: striped (默认) | locality_fair | nearest
+  DRAFT_EPLB_MAP=<PATH|off>  Draft Static EPLB 映射 .pt (默认 /home/proj_sglang_open/expert_dist/draft_ep32_bs30_r32.pt; 传 off 可关闭)
+  MEM_FRACTION_STATIC=<FLOAT>          静态显存比例 (默认 0.79，留足 BS=32 KV 与 CUDA Graph 空间)
+  SGLANG_HCU_MHC_MIX_DOT_PRECISION=tf32|fp32   mHC 边界混合 dot 精度 (默认 tf32)
   SIMULATE_ACC_LEN=<FLOAT>   直接指定模拟接受长度 (设置且非 0/off 时生效)
   PROFILE_MODE=0|1           0: 正常性能/SLA 模式 (默认); 1: 开启 GPU kernel + cpu_op trace 抓取环境
   SGLANG_TORCH_PROFILER_DIR=<DIR>   PROFILE_MODE=1 时默认 trace 根目录 (默认 /home/proj_sglang_open/profile/decode_bench_traces)
@@ -120,7 +122,7 @@ DIST_TIMEOUT=${DIST_TIMEOUT:-1800}
 
 # --- 服务容量 / 显存 / 投机采样 / EPLB / Weight-Cache ---
 MAX_RUNNING_REQUESTS=${MAX_RUNNING_REQUESTS:-1024}
-MEM_FRACTION_STATIC=${MEM_FRACTION_STATIC:-0.89}
+MEM_FRACTION_STATIC=${MEM_FRACTION_STATIC:-0.79}
 CUDA_GRAPH_MAX_BS_DECODE=${CUDA_GRAPH_MAX_BS_DECODE:-32}
 CPU_OFFLOAD_GB=${CPU_OFFLOAD_GB:-0}
 WEIGHT_CACHE=${WEIGHT_CACHE:-${WEIGHT_CACHE_MODE:-off}}                    # off | daemon | client
@@ -134,6 +136,7 @@ DSPARK_BLOCK_SIZE=${DSPARK_BLOCK_SIZE:-5}
 EPLB_DISPATCH=${EPLB_DISPATCH:-static}
 EPLB_REDUNDANT=${EPLB_REDUNDANT:-32}
 EPLB_LOCATION=${EPLB_LOCATION:-/home/proj_sglang_open/expert_dist/ep32_1120_selected_r32.pt}
+DRAFT_EPLB_MAP=${DRAFT_EPLB_MAP:-/home/proj_sglang_open/expert_dist/draft_ep32_bs30_r32.pt}
 LPLB_HIP_SOLVER=${SGLANG_LPLB_HIP_SOLVER:-}
 LOAD_BALANCE_METHOD=${LOAD_BALANCE_METHOD:-round_robin}
 EXPERT_RECORDER_MODE=${EXPERT_RECORDER_MODE:-}
@@ -152,8 +155,7 @@ ENABLE_DEEP_EP_NORMAL_MNVL=${DEEP_EP_NORMAL_MNVL:-0}                      # 0: �
 DEFAULT_IB_DEVICES="mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9,mlx5_10,mlx5_11,mlx5_12,mlx5_13,mlx5_14,mlx5_15"
 IB_DEVICES=${IB_DEVICES:-$DEFAULT_IB_DEVICES}
 SOCKET_IFNAME=${SOCKET_IFNAME:-roce01}
-GEMM_TUNING_ROOT=${GEMM_TUNING_ROOT:-${GEMM_PACKAGE_ROOT:-/home/daishiqiang/sglang-ws/1218-bs32}}
-SERVICE_INT8_ALGO_CONFIG=${SERVICE_INT8_ALGO_CONFIG:-${SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG:-}}
+GEMM_TUNING_ROOT=${GEMM_TUNING_ROOT:-/home/daishiqiang/sglang-ws/gemm_1221_64cu/result}
 ENGRAM_HOST_TABLE_LAYOUT=${ENGRAM_HOST_TABLE_LAYOUT:-${SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT:-shared}}
 EP_STATIC_DISPATCH_POLICY=${EP_STATIC_DISPATCH_POLICY:-${HCU_PLUGIN_EP_STATIC_DISPATCH_POLICY:-striped}}
 
@@ -254,6 +256,7 @@ export PYTHONPATH="$OPEN_SGLANG_PYTHONPATH"
 unset CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES GPU_DEVICE_ORDINAL
 unset NCCL_TOPO_FILE
 unset SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR   # 不启用 EPLB recorder
+export SGLANG_ENABLE_EPLB_BALANCEDNESS_METRIC="${SGLANG_ENABLE_EPLB_BALANCEDNESS_METRIC:-0}"
 
 # --- [3.2] 超节点通信、设备与线程环境 (对齐 72cu 16-NIC + RoCE 拓扑) ---
 export HIP_VISIBLE_DEVICES=$(seq -s, 0 $((LOCAL_HCUS - 1)))
@@ -300,10 +303,10 @@ export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
 # --- [3.3] W4A8-INT4 算子与基础性能优化 (对齐 72cu 实测配置) ---
 unset SGLANG_USE_FP8_W8A8_MOE
 unset SGLANG_SIMULATE_ACC_LEN SGLANG_SIMULATE_ACC_METHOD
-if [[ -n "${DRAFT_EPLB_MAP:-}" ]]; then
+if [[ -n "${DRAFT_EPLB_MAP:-}" && "$DRAFT_EPLB_MAP" != "off" && "$DRAFT_EPLB_MAP" != "none" && "$DRAFT_EPLB_MAP" != "0" ]]; then
     [[ -f "$DRAFT_EPLB_MAP" ]] || die "Missing DRAFT_EPLB_MAP: $DRAFT_EPLB_MAP"
     export HCU_PLUGIN_EP_DRAFT_MAP="$DRAFT_EPLB_MAP"
-elif [[ -n "${HCU_PLUGIN_EP_DRAFT_MAP:-}" ]]; then
+elif [[ -n "${HCU_PLUGIN_EP_DRAFT_MAP:-}" && "${DRAFT_EPLB_MAP:-}" != "off" && "${DRAFT_EPLB_MAP:-}" != "none" && "${DRAFT_EPLB_MAP:-}" != "0" ]]; then
     [[ -f "$HCU_PLUGIN_EP_DRAFT_MAP" ]] || die "Missing HCU_PLUGIN_EP_DRAFT_MAP: $HCU_PLUGIN_EP_DRAFT_MAP"
 else
     unset HCU_PLUGIN_EP_DRAFT_MAP HCU_PLUGIN_EP_DRAFT_SHA256
@@ -352,13 +355,6 @@ export SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED="${SGLANG_LIGHTOP_DEQUANTIZE_K_CA
 export SGLANG_OPT_DSV41_SMALL_OP_FUSION=1
 
 export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
-# if [[ -z "$ENGRAM_HOST_TABLE_LAYOUT" ]]; then
-#     if [[ "$WEIGHT_CACHE" != "off" ]]; then
-#         ENGRAM_HOST_TABLE_LAYOUT=shared
-#     else
-#         ENGRAM_HOST_TABLE_LAYOUT=per_rank
-#     fi
-# fi
 export SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT=$ENGRAM_HOST_TABLE_LAYOUT
 export SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION=1
 export SGLANG_HCU_OPT_ENGRAM_GATE=1
@@ -372,6 +368,7 @@ export SGLANG_HCU_FAST_DSPARK_DRAFT_META="${SGLANG_HCU_FAST_DSPARK_DRAFT_META:-1
 export SGLANG_HCU_DSV4_FAST_DRAFT_METADATA="${SGLANG_HCU_DSV4_FAST_DRAFT_METADATA:-1}"
 export SGLANG_HCU_FUSE_MEGA_MOE_SHARED_ADD="${SGLANG_HCU_FUSE_MEGA_MOE_SHARED_ADD:-1}"
 export SGLANG_HCU_FUSED_MHC_MIX_STATS="${SGLANG_HCU_FUSED_MHC_MIX_STATS:-1}"
+export SGLANG_HCU_MHC_MIX_DOT_PRECISION="${SGLANG_HCU_MHC_MIX_DOT_PRECISION:-tf32}"
 export HSA_USERPTR_FOR_PAGED_MEM=0
 export SGLANG_KVALLOC_KERNEL=0
 
@@ -398,20 +395,10 @@ case "${SGLANG_HCU_DSV41_DECODE_GEMM:-hybrid}" in
 esac
 if [[ "$GEMM_TUNING_ROOT" != "none" && "$GEMM_TUNING_ROOT" != "off" && "$GEMM_TUNING_ROOT" != "0" ]]; then
     export GEMM_TUNING_ROOT
-    if [[ -s "$GEMM_TUNING_ROOT/hipblaslt.config" ]]; then
-        # 现场原生调优结果，含 NN INT8 预打包投影。
-        export ROCBLAS_TENSILE_LIBPATH="$GEMM_TUNING_ROOT/rocblas/library_gpu6"
-        export HIPBLASLT_TUNING_OVERRIDE_FILE="$GEMM_TUNING_ROOT/hipblaslt.config"
-        grep -qE '^[[:space:]]*N,N,0,.*i8_r,i8_r,i32_r,i32_r,i32_r,' "$HIPBLASLT_TUNING_OVERRIDE_FILE" || die "hipblaslt.config 缺少 NN INT8 调优结果"
-        export SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG="${SERVICE_INT8_ALGO_CONFIG:-auto}"
-    else
-        # 64CU 实测配置。
-        export ROCBLAS_TENSILE_LIBPATH="$GEMM_TUNING_ROOT/rocblas/library"
-        export HIPBLASLT_TUNING_OVERRIDE_FILE="$GEMM_TUNING_ROOT/hipblaslt/tuning.txt"
-        export SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG="${SERVICE_INT8_ALGO_CONFIG:-$GEMM_TUNING_ROOT/hipblaslt/packed_bs32.json}"
-        [[ "$SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG" == auto || -s "$SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG" ]] || die "Missing $SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG"
-    fi
+    export ROCBLAS_TENSILE_LIBPATH="$GEMM_TUNING_ROOT/rocblas/library_gpu6"
+    export HIPBLASLT_TUNING_OVERRIDE_FILE="$GEMM_TUNING_ROOT/hipblaslt.config"
     [[ -d "$ROCBLAS_TENSILE_LIBPATH" && -s "$HIPBLASLT_TUNING_OVERRIDE_FILE" ]] || die "Incomplete GEMM tuning directory: $GEMM_TUNING_ROOT"
+    grep -qE '^[[:space:]]*N,N,0,.*i8_r,i8_r,i32_r,i32_r,i32_r,' "$HIPBLASLT_TUNING_OVERRIDE_FILE" || die "hipblaslt.config 缺少 NN INT8 调优结果"
 fi
 
 # --- [3.4] MoE 后端可配分支 (通过 MOE_MODE=deepep|megamoe 统一切换，均开启 Decode CUDA Graph) ---
