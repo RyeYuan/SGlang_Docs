@@ -17,7 +17,7 @@
 #   DRY_RUN=0 MOE_MODE=megamoe WEIGHT_CACHE=daemon bash dpsk-v41-int4-best-start-d.sh
 #   DRY_RUN=0 MOE_MODE=megamoe WEIGHT_CACHE=client bash dpsk-v41-int4-best-start-d.sh
 #   DRY_RUN=shapes MOE_MODE=megamoe bash dpsk-v41-int4-best-start-d.sh
-#   # 64CU BS=32 最优预设 (MegaMoE MLS + Draft EPLB + mHC tf32 + hybrid GEMM, ~76-77 ms/step):
+#   # 64CU BS=32 最优预设 (MegaMoE MLS + Draft EPLB + mHC tf32 + hybrid GEMM + DeepGEMM FP4 + AITER Gather, ~74.7 ms/step):
 #   DRY_RUN=0 FAKE_P=1 bash dpsk-v41-int4-best-start-d.sh
 # ==============================================================================
 set -eo pipefail
@@ -54,7 +54,17 @@ usage() {
   SIMULATE_ACC_LEN=<FLOAT>   直接指定模拟接受长度 (设置且非 0/off 时生效)
   PROFILE_MODE=0|1           0: 正常性能/SLA 模式 (默认); 1: 开启 GPU kernel + cpu_op trace 抓取环境
   SGLANG_TORCH_PROFILER_DIR=<DIR>   PROFILE_MODE=1 时默认 trace 根目录 (默认 /home/proj_sglang_open/profile/decode_bench_traces)
-  SGLANG_DSV41_HCU_INT8_INDEXER=0|1   0: 使用默认 FP4 LightOp Indexer (对齐 72cu); 1: 强制 INT8 Indexer (默认 0)
+  SGLANG_DSV41_HCU_INT8_INDEXER=0|1   0: 使用默认 FP4 Indexer (对齐 72cu); 1: 强制 INT8 Indexer (默认 0)
+  SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND=deepgemm|lightop   FP4 paged MQA logits 后端 (默认 deepgemm)
+  DG_FP4_PAGED_MQA_KERNEL=auto|row_reuse|bf8   DeepGEMM FP4 内核选择 (默认 auto)
+  SGLANG_DSV4_HCU_BF16_GATHER_BACKEND=aiter|lightop   DSV4 FP8->BF16 KV gather 后端 (默认 aiter)
+  SGLANG_DSV41_SWIGLU_QUANT_BACKEND=aiter|lightop     PR #261 SwiGLU d=2304 INT8 量化后端 (默认 aiter)
+  SGLANG_HCU_DSV41_MHC_BLOCK32=0|1                  mHC boundary block32 路径 (默认 1)
+  SGLANG_HCU_LIGHTOP_MHC_BOUNDARY=0|4               mHC boundary AITER wave4/packed_verify (默认 4)
+  SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN=0|1          mHC RMSNorm+INT8+Sinkhorn 单 launch (默认 1)
+  SGLANG_HCU_MHC_PACK120=0|1                        mHC packed_verify 权重重排 (默认 1，覆盖 BS 1..32)
+  SGLANG_HCU_FAST_CANDIDATE_TOPK=0|1                PR #347 可选快速候选 TopK (默认 0)
+  SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP=0|1          PR #347 可选 verify compact gather 去重 (默认 0)
   DEEP_EP_NORMAL_MNVL=0|1             0: 对齐 72cu Decode low_latency 默认关闭; 1: 显式开启 (默认 0)
   LOG_TO_FILE=1|0            DRY_RUN=0 时是否自动写入 $LOG_DIR/decode_rank*.log (默认 1)
 EOF
@@ -145,10 +155,20 @@ TARGET_LM_HEAD_VP_SIZE=${TARGET_LM_HEAD_VP_SIZE:-${SGLANG_DSPARK_TARGET_LM_HEAD_
 DRAFT_LM_HEAD_VP_SIZE=${DRAFT_LM_HEAD_VP_SIZE:-1}
 
 # --- 精度/调试/Profiling 可控开关 (默认与 72cu 实测行为对齐) ---
-FAKE_P=${FAKE_P:-0}                                                       # 1: 启用模拟接受长度 (默认 3.7, match-expected)
+FAKE_P=${FAKE_P:-1}                                                       # 1: 启用模拟接受长度 (默认 3.7, match-expected)
 SIMULATE_ACC_LEN=${SIMULATE_ACC_LEN:-}
 PROFILE_MODE=${PROFILE_MODE:-0}                                           # 0: 性能模式 | 1: 抓 GPU kernel + cpu_op trace 模式
-INT8_INDEXER=${SGLANG_DSV41_HCU_INT8_INDEXER:-0}                          # 0: 默认 FP4 LightOp Indexer (对齐 72cu); 1: 强制 INT8 Indexer
+INT8_INDEXER=${SGLANG_DSV41_HCU_INT8_INDEXER:-0}                          # 0: 默认 FP4 Indexer (对齐 72cu); 1: 强制 INT8 Indexer
+FP4_INDEXER_BACKEND=${SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND:-deepgemm} # deepgemm (默认最优) | lightop
+DG_FP4_PAGED_MQA_KERNEL=${DG_FP4_PAGED_MQA_KERNEL:-auto}                   # auto (默认: dense decode bf8, 其余 row_reuse/req6) | row_reuse | bf8
+BF16_GATHER_BACKEND=${SGLANG_DSV4_HCU_BF16_GATHER_BACKEND:-aiter}          # aiter (默认最优, PR #60) | lightop
+SWIGLU_QUANT_BACKEND=${SGLANG_DSV41_SWIGLU_QUANT_BACKEND:-aiter}          # aiter (默认最优, PR #261) | lightop
+MHC_BLOCK32=${SGLANG_HCU_DSV41_MHC_BLOCK32:-1}                            # 1: mHC block32
+MHC_BOUNDARY_MODE=${SGLANG_HCU_LIGHTOP_MHC_BOUNDARY:-4}                   # 4: AITER hc_boundary_partial_wave4_out (packed_verify)
+MHC_RMS_INT8_SINKHORN=${SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN:-1}          # 1: AITER rmsnorm_int8_sinkhorn_out (q11)
+MHC_PACK120=${SGLANG_HCU_MHC_PACK120:-1}                                  # 1: packed_verify 权重缓存重排 (BS 1..32)
+FAST_CANDIDATE_TOPK=${SGLANG_HCU_FAST_CANDIDATE_TOPK:-1}                  # PR #347 可选开关 (默认 1)
+VERIFY_COMPACT_DEDUP=${SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP:-1}           # PR #347 可选开关 (默认 1)
 ENABLE_DEEP_EP_NORMAL_MNVL=${DEEP_EP_NORMAL_MNVL:-0}                      # 0: 对齐 72cu Decode low_latency 默认关闭; 1: 显式开启
 
 # --- 网络 (16 张全量 ACTIVE RoCE 网卡) & 64CU W4A8 GEMM 调优包 ---
@@ -172,6 +192,16 @@ case "$MOE_MODE" in deepep|megamoe) ;; *) die "MOE_MODE must be 'deepep' or 'meg
 case "$WEIGHT_CACHE" in off|daemon|client) ;; *) die "WEIGHT_CACHE must be 'off', 'daemon', or 'client', got: $WEIGHT_CACHE" ;; esac
 case "$WEIGHT_CACHE_FORCE" in 0|1) ;; *) die "WEIGHT_CACHE_FORCE must be 0 or 1, got: $WEIGHT_CACHE_FORCE" ;; esac
 case "$PROFILE_MODE" in 0|1) ;; *) die "PROFILE_MODE must be 0 or 1, got: $PROFILE_MODE" ;; esac
+case "$FP4_INDEXER_BACKEND" in lightop|deepgemm) ;; *) die "SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND must be 'lightop' or 'deepgemm', got: $FP4_INDEXER_BACKEND" ;; esac
+case "$DG_FP4_PAGED_MQA_KERNEL" in auto|row_reuse|bf8) ;; *) die "DG_FP4_PAGED_MQA_KERNEL must be 'auto', 'row_reuse', or 'bf8', got: $DG_FP4_PAGED_MQA_KERNEL" ;; esac
+case "$BF16_GATHER_BACKEND" in lightop|aiter) ;; *) die "SGLANG_DSV4_HCU_BF16_GATHER_BACKEND must be 'lightop' or 'aiter', got: $BF16_GATHER_BACKEND" ;; esac
+case "$SWIGLU_QUANT_BACKEND" in lightop|aiter) ;; *) die "SGLANG_DSV41_SWIGLU_QUANT_BACKEND must be 'lightop' or 'aiter', got: $SWIGLU_QUANT_BACKEND" ;; esac
+case "$MHC_BLOCK32" in 0|1) ;; *) die "SGLANG_HCU_DSV41_MHC_BLOCK32 must be 0 or 1, got: $MHC_BLOCK32" ;; esac
+case "$MHC_BOUNDARY_MODE" in 0|4) ;; *) die "SGLANG_HCU_LIGHTOP_MHC_BOUNDARY must be 0 or 4, got: $MHC_BOUNDARY_MODE" ;; esac
+case "$MHC_RMS_INT8_SINKHORN" in 0|1) ;; *) die "SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN must be 0 or 1, got: $MHC_RMS_INT8_SINKHORN" ;; esac
+case "$MHC_PACK120" in 0|1) ;; *) die "SGLANG_HCU_MHC_PACK120 must be 0 or 1, got: $MHC_PACK120" ;; esac
+case "$FAST_CANDIDATE_TOPK" in 0|1) ;; *) die "SGLANG_HCU_FAST_CANDIDATE_TOPK must be 0 or 1, got: $FAST_CANDIDATE_TOPK" ;; esac
+case "$VERIFY_COMPACT_DEDUP" in 0|1) ;; *) die "SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP must be 0 or 1, got: $VERIFY_COMPACT_DEDUP" ;; esac
 
 # 公共静态拓扑与投机采样参数 (服务与离线 Shape 分析共享)
 DECODE_TOPOLOGY_ARGS=(
@@ -359,6 +389,16 @@ export SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT=$ENGRAM_HOST_TABLE_LAYOUT
 export SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION=1
 export SGLANG_HCU_OPT_ENGRAM_GATE=1
 export SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER=1
+export SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND="$FP4_INDEXER_BACKEND"
+export DG_FP4_PAGED_MQA_KERNEL="$DG_FP4_PAGED_MQA_KERNEL"
+export SGLANG_DSV4_HCU_BF16_GATHER_BACKEND="$BF16_GATHER_BACKEND"
+export SGLANG_DSV41_SWIGLU_QUANT_BACKEND="$SWIGLU_QUANT_BACKEND"
+export SGLANG_HCU_DSV41_MHC_BLOCK32="$MHC_BLOCK32"
+export SGLANG_HCU_LIGHTOP_MHC_BOUNDARY="$MHC_BOUNDARY_MODE"
+export SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN="$MHC_RMS_INT8_SINKHORN"
+export SGLANG_HCU_MHC_PACK120="$MHC_PACK120"
+export SGLANG_HCU_FAST_CANDIDATE_TOPK="$FAST_CANDIDATE_TOPK"
+export SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP="$VERIFY_COMPACT_DEDUP"
 
 export SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA=1
 export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
@@ -564,6 +604,8 @@ print_summary() {
     fi
     echo "[INT4-Decode] HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES | IB=${#IB_PORTS[@]} NICs ($IB_DEVICES)"
     echo "[INT4-Decode] NUMA=(${NUMA_NODES[*]}) | GEMM_TUNING_ROOT=${GEMM_TUNING_ROOT:-disabled}"
+    echo "[INT4-Decode] FP4_INDEXER_BACKEND=$FP4_INDEXER_BACKEND (kernel=$DG_FP4_PAGED_MQA_KERNEL) | BF16_GATHER_BACKEND=$BF16_GATHER_BACKEND"
+    echo "[INT4-Decode] SWIGLU_QUANT_BACKEND=$SWIGLU_QUANT_BACKEND | mHC=(blk32=$MHC_BLOCK32, bnd=$MHC_BOUNDARY_MODE, sink=$MHC_RMS_INT8_SINKHORN, pack120=$MHC_PACK120) | PR347=(fast_topk=$FAST_CANDIDATE_TOPK, dedup=$VERIFY_COMPACT_DEDUP)"
     if [[ "$MOE_MODE" == "deepep" ]]; then
         echo "[INT4-Decode] DeepEP mode=$DEEPEP_MODE | runner=$MOE_RUNNER_BACKEND | max_tokens/rank=$DEEPEP_MAX_TOKENS_PER_RANK | HIPC_TUNING=$SGLANG_HCU_DSV41_W4A8_HIPC_TUNING | SBO=on | decode_graph=on (max_bs=$CUDA_GRAPH_MAX_BS_DECODE)"
     else
@@ -576,7 +618,7 @@ print_summary() {
     fi
     echo "--------------------------------------------------------------------------------"
     echo "# 关键生效环境变量:"
-    env | grep -E '^(HCU_|SGLANG_|SGLANG_LPLB_|LIGHTOP_|W8A8_|NCCL_|GLOO_|UCX_|MC_|ROCSHMEM_|DEEP_EP_|DG_MEGA_|DG_W4A8_|GPU_MAX_HW_QUEUES|TOKENIZERS_PARALLELISM|HIP_VISIBLE_DEVICES|HIP_BUFFER_EXTRA_SIZE|HIP_GRAPH_|DEEPEP_CPU_TIMEOUT_SECS|HSA_USERPTR_FOR_PAGED_MEM|ROCBLAS_|HIPBLASLT_|GEMM_TUNING_ROOT|PYTHONPATH|NO_PROXY)[^=]*=' \
+    env | grep -E '^(HCU_|SGLANG_|SGLANG_LPLB_|LIGHTOP_|W8A8_|NCCL_|GLOO_|UCX_|MC_|ROCSHMEM_|DEEP_EP_|DG_MEGA_|DG_W4A8_|DG_FP4_|GPU_MAX_HW_QUEUES|TOKENIZERS_PARALLELISM|HIP_VISIBLE_DEVICES|HIP_BUFFER_EXTRA_SIZE|HIP_GRAPH_|DEEPEP_CPU_TIMEOUT_SECS|HSA_USERPTR_FOR_PAGED_MEM|ROCBLAS_|HIPBLASLT_|GEMM_TUNING_ROOT|PYTHONPATH|NO_PROXY)[^=]*=' \
         | sort | sed 's/^/  export /'
     echo "--------------------------------------------------------------------------------"
     echo "# 完整 CLI 命令:"
