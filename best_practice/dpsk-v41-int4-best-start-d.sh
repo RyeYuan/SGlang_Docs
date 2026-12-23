@@ -39,7 +39,10 @@ usage() {
 核心环境变量:
   DRY_RUN=1|check|0|shapes   1: 预览配置 | check: 校验 CLI/模型/EPLB/算子/IPC | 0: 启动服务 | shapes: 导出 MegaMoE Shape (默认 1)
   MOE_MODE=deepep|megamoe    Target/DSpark MoE 通信与计算后端 (默认 megamoe; 两者均开启 Decode CUDA Graph)
-  WEIGHT_CACHE=off|daemon|client   Weight-Cache 模式 (兼容 WEIGHT_CACHE_MODE 别名; 默认 off)
+  DISAGG_MODE=decode|none|off      PD 模式: decode (默认, PD 分离) | none/off (统一 PD, 用于精度评测; 支持 PD_OPEN=0 别名)
+  CHUNKED_PREFILL_SIZE=<INT>       统一 PD 下 --chunked-prefill-size (默认 8192 = 256/rank across DP32)
+  MAX_PREFILL_TOKENS=<INT>         统一 PD 下 --max-prefill-tokens (默认 8192)
+  WEIGHT_CACHE=off|daemon|client   Weight-Cache 模式 (兼容 WEIGHT_CACHE_MODE 别名; 默认 off; 统一 PD 仅支持 off)
   WEIGHT_CACHE_DIST_INIT_METHOD=<tcp://HOST:PORT>   daemon 分布式初始化地址 (默认按 DIST_INIT_ADDR 端口+100 自动派生)
   WEIGHT_CACHE_SOCKET=<PATH>       可选自定义 weight-cache Unix socket 路径
   WEIGHT_CACHE_TIMEOUT=<SECS>      可选 weight-cache 超时时间
@@ -49,7 +52,7 @@ usage() {
   FAKE_P=0|1                 1: 启用模拟接受长度 (默认 SGLANG_SIMULATE_ACC_LEN=3.7, match-expected; 默认 0)
   EP_STATIC_DISPATCH_POLICY=<POLICY>   Static 专家副本策略: striped (默认) | locality_fair | nearest
   DRAFT_EPLB_MAP=<PATH|off>  Draft Static EPLB 映射 .pt (默认 /home/proj_sglang_open/expert_dist/draft_ep32_bs30_r32.pt; 传 off 可关闭)
-  MEM_FRACTION_STATIC=<FLOAT>          静态显存比例 (默认 0.79，留足 BS=32 KV 与 CUDA Graph 空间)
+  MEM_FRACTION_STATIC=<FLOAT>          静态显存比例 (decode 默认 0.79，统一 PD 默认 0.83)
   SGLANG_HCU_MHC_MIX_DOT_PRECISION=tf32|fp32   mHC 边界混合 dot 精度 (默认 tf32)
   SIMULATE_ACC_LEN=<FLOAT>   直接指定模拟接受长度 (设置且非 0/off 时生效)
   PROFILE_MODE=0|1           0: 正常性能/SLA 模式 (默认); 1: 开启 GPU kernel + cpu_op trace 抓取环境
@@ -63,8 +66,8 @@ usage() {
   SGLANG_HCU_LIGHTOP_MHC_BOUNDARY=0|4               mHC boundary AITER wave4/packed_verify (默认 4)
   SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN=0|1          mHC RMSNorm+INT8+Sinkhorn 单 launch (默认 1)
   SGLANG_HCU_MHC_PACK120=0|1                        mHC packed_verify 权重重排 (默认 1，覆盖 BS 1..32)
-  SGLANG_HCU_FAST_CANDIDATE_TOPK=0|1                PR #347 可选快速候选 TopK (默认 0)
-  SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP=0|1          PR #347 可选 verify compact gather 去重 (默认 0)
+  SGLANG_HCU_FAST_CANDIDATE_TOPK=0|1                PR #347 快速候选 TopK (默认 1)
+  SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP=0|1          PR #347 verify compact gather 去重 (默认 1)
   DEEP_EP_NORMAL_MNVL=0|1             0: 对齐 72cu Decode low_latency 默认关闭; 1: 显式开启 (默认 0)
   LOG_TO_FILE=1|0            DRY_RUN=0 时是否自动写入 $LOG_DIR/decode_rank*.log (默认 1)
 EOF
@@ -130,9 +133,24 @@ DIST_INIT_ADDR=${DIST_INIT_ADDR:-${MASTER_IP}:6244}
 BOOTSTRAP_PORT=${BOOTSTRAP_PORT:-8998}
 DIST_TIMEOUT=${DIST_TIMEOUT:-1800}
 
+# --- PD 模式 (需在 source env.sh 之前读取用户显式传入的 PD_OPEN=0) ---
+if [[ -n "${DISAGG_MODE:-}" ]]; then
+    DISAGG_MODE="$DISAGG_MODE"
+elif [[ "${PD_OPEN:-}" == "0" ]]; then
+    DISAGG_MODE="none"
+else
+    DISAGG_MODE="decode"
+fi
+CHUNKED_PREFILL_SIZE=${CHUNKED_PREFILL_SIZE:-8192}
+MAX_PREFILL_TOKENS=${MAX_PREFILL_TOKENS:-8192}
+
 # --- 服务容量 / 显存 / 投机采样 / EPLB / Weight-Cache ---
 MAX_RUNNING_REQUESTS=${MAX_RUNNING_REQUESTS:-1024}
-MEM_FRACTION_STATIC=${MEM_FRACTION_STATIC:-0.79}
+if [[ "$DISAGG_MODE" == "none" || "$DISAGG_MODE" == "off" ]]; then
+    MEM_FRACTION_STATIC=${MEM_FRACTION_STATIC:-0.83}
+else
+    MEM_FRACTION_STATIC=${MEM_FRACTION_STATIC:-0.79}
+fi
 CUDA_GRAPH_MAX_BS_DECODE=${CUDA_GRAPH_MAX_BS_DECODE:-32}
 CPU_OFFLOAD_GB=${CPU_OFFLOAD_GB:-0}
 WEIGHT_CACHE=${WEIGHT_CACHE:-${WEIGHT_CACHE_MODE:-off}}                    # off | daemon | client
@@ -189,7 +207,11 @@ LOG_DIR=${LOG_DIR:-$SCRIPT_DIR/log}
 case "$DRY_RUN" in 1|check|0|shapes) ;; *) die "Invalid DRY_RUN=$DRY_RUN (expected 1|check|0|shapes)" ;; esac
 case "$MOE_MODE" in deepep|megamoe) ;; *) die "MOE_MODE must be 'deepep' or 'megamoe', got: $MOE_MODE" ;; esac
 [[ "$DSPARK_MOE_MODE" == "$MOE_MODE" ]] || die "Target ($MOE_MODE) and DSpark ($DSPARK_MOE_MODE) MOE_MODE must match"
+case "$DISAGG_MODE" in decode|none|off) ;; *) die "DISAGG_MODE must be 'decode', 'none', or 'off', got: $DISAGG_MODE" ;; esac
 case "$WEIGHT_CACHE" in off|daemon|client) ;; *) die "WEIGHT_CACHE must be 'off', 'daemon', or 'client', got: $WEIGHT_CACHE" ;; esac
+if [[ "$DISAGG_MODE" == "none" || "$DISAGG_MODE" == "off" ]]; then
+    [[ "$WEIGHT_CACHE" == "off" ]] || die "Unified PD (DISAGG_MODE=$DISAGG_MODE) requires WEIGHT_CACHE=off (got WEIGHT_CACHE=$WEIGHT_CACHE; see hcu_sglang/weight_cache/protocol.py:113)"
+fi
 case "$WEIGHT_CACHE_FORCE" in 0|1) ;; *) die "WEIGHT_CACHE_FORCE must be 0 or 1, got: $WEIGHT_CACHE_FORCE" ;; esac
 case "$PROFILE_MODE" in 0|1) ;; *) die "PROFILE_MODE must be 0 or 1, got: $PROFILE_MODE" ;; esac
 case "$FP4_INDEXER_BACKEND" in lightop|deepgemm) ;; *) die "SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND must be 'lightop' or 'deepgemm', got: $FP4_INDEXER_BACKEND" ;; esac
@@ -542,6 +564,22 @@ esac
 # ==============================================================================
 # 4. 完整 CLI 启动参数列表 (对齐 SGLang v0.5.22 + hcu_sglang 插件接口)
 # ==============================================================================
+DISAGG_CLI_ARGS=()
+if [[ "$DISAGG_MODE" == "decode" ]]; then
+    DISAGG_CLI_ARGS=(
+        --disaggregation-mode decode
+        --disaggregation-transfer-backend mooncake
+        --disaggregation-ib-device "$IB_DEVICES"
+        --disaggregation-bootstrap-port "$BOOTSTRAP_PORT"
+    )
+else
+    DISAGG_CLI_ARGS=(
+        --skip-server-warmup
+        --chunked-prefill-size "$CHUNKED_PREFILL_SIZE"
+        --max-prefill-tokens "$MAX_PREFILL_TOKENS"
+    )
+fi
+
 CLI_ARGS=(
     # 模型与分布式
     --model-path "$MODEL_PATH"
@@ -561,11 +599,8 @@ CLI_ARGS=(
     --init-expert-location "$EPLB_LOCATION"
     --disable-custom-all-reduce
 
-    # PD 分离 (Decode)
-    --disaggregation-mode decode
-    --disaggregation-transfer-backend mooncake
-    --disaggregation-ib-device "$IB_DEVICES"
-    --disaggregation-bootstrap-port "$BOOTSTRAP_PORT"
+    # PD 模式 (decode 分离或 unified 精度评测)
+    "${DISAGG_CLI_ARGS[@]}"
 
     # 显存、Graph、NUMA 与系统选项
     --mem-fraction-static "$MEM_FRACTION_STATIC"
@@ -598,7 +633,7 @@ fi
 print_summary() {
     echo "================================================================================"
     echo "[INT4-Decode] Host=$(hostname -s) | NODE_RANK=$NODE_RANK | IP=$SGLANG_HOST_IP | Port=$PORT"
-    echo "[INT4-Decode] MOE_MODE=$MOE_MODE | DSPARK_MOE_MODE=$DSPARK_MOE_MODE | WEIGHT_CACHE=$WEIGHT_CACHE | PROFILE_MODE=$PROFILE_MODE | DRY_RUN=$DRY_RUN | FAKE_P=$FAKE_P (ACC=${SGLANG_SIMULATE_ACC_LEN:-off})"
+    echo "[INT4-Decode] DISAGG_MODE=$DISAGG_MODE | MEM_FRACTION_STATIC=$MEM_FRACTION_STATIC | MOE_MODE=$MOE_MODE | DSPARK_MOE_MODE=$DSPARK_MOE_MODE | WEIGHT_CACHE=$WEIGHT_CACHE | PROFILE_MODE=$PROFILE_MODE | DRY_RUN=$DRY_RUN | FAKE_P=$FAKE_P (ACC=${SGLANG_SIMULATE_ACC_LEN:-off})"
     if [[ "$PROFILE_MODE" == "1" ]]; then
         echo "[INT4-Decode] Profiling: GPU_kernel+cpu_op=on (HIP_GRAPH_ACCUMULATE_DISPATCH=0, HIP_GRAPH_USE_CMD_CACHE=0, dir=$SGLANG_TORCH_PROFILER_DIR)"
     fi

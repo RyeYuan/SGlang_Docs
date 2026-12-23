@@ -29,15 +29,18 @@ import torch
 backend = flag('--moe-a2a-backend')
 assert v.moe_a2a_backend == v.speculative_moe_a2a_backend == backend
 assert v.tp_size == v.ep_size == int(flag('--tp-size'))
-assert v.disaggregation_mode == flag('--disaggregation-mode')
+expected_disagg = flag('--disaggregation-mode') if '--disaggregation-mode' in sys.argv else 'null'
+assert v.disaggregation_mode == expected_disagg, (v.disaggregation_mode, expected_disagg)
 assert v.ep_dispatch_algorithm == flag('--ep-dispatch-algorithm') and v.ep_num_redundant_experts == int(flag('--ep-num-redundant-experts'))
 assert v.speculative_algorithm == 'DSPARK' and v.speculative_dspark_block_size == 5
 assert v.disable_custom_all_reduce
 assert len(v.numa_node) == v.tp_size // v.nnodes
-if v.disaggregation_mode == 'decode':
+if v.disaggregation_mode in ('decode', 'null'):
     assert v.attn_dp_size == 32 and v.nnodes == 2 and v.dp_size == 1
     assert v.node_rank == int(flag('--node-rank')) and v.dist_init_addr == '10.243.1.5:6244'
     assert v.enable_dp_lm_head and v.tokenizer_worker_num == 4
+    if v.disaggregation_mode == 'null':
+        assert '--chunked-prefill-size' in sys.argv and '--max-prefill-tokens' in sys.argv
 else:
     assert v.attn_cp_size == 8 and v.nnodes == 1
 if backend == 'deepep':
